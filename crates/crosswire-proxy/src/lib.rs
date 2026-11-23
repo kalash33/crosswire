@@ -24,7 +24,9 @@ pub use capture::Budget;
 pub use config::{ProxyAuth, ProxyConfig};
 pub use counters::Counters;
 pub use error::ProxyError;
-pub use handler::{BoxFuture, Decision, Handler, HeldRequest, NoopHandler};
+pub use handler::{
+    BoxFuture, Decision, ExchangeTag, Handler, HeldRequest, HeldResponse, NoopHandler,
+};
 pub use intercept::{
     EditedBytes, HeldBytes, HeldSummary, Intercept, InterceptError, InterceptRules, OnTimeout,
     Overflow,

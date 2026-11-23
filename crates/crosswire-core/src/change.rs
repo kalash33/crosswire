@@ -38,7 +38,7 @@ pub enum ChangeReason {
     ContentLength,
     /// A match/replace rule fired.
     MatchReplace {
-        /// Name of the rule.
+        /// ULID of the rule.
         rule: String,
     },
     /// An Intruder payload position was filled.

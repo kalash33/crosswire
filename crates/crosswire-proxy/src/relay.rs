@@ -35,7 +35,7 @@ use crate::generated::{
     fill, generated, BAD_GATEWAY_CONNECT, BAD_GATEWAY_TLS, BAD_REQUEST_PARSE, GATEWAY_TIMEOUT,
     REFUSED_DESTINATION,
 };
-use crate::handler::HeldRequest;
+use crate::handler::{ExchangeTag, HeldRequest, HeldResponse};
 use crate::listener::{self, ConnCtx, Shared};
 use crate::pump::{Clock, Probe, Pump, PumpEnd, PumpFail};
 use crate::record::RecordCtx;
@@ -87,6 +87,9 @@ pub(crate) struct ExchangeDraft {
     pub(crate) diffs: Vec<Diff>,
     pub(crate) req_body: CaptureResult,
     pub(crate) resp_head: Option<RawMessage>,
+    /// The edits from the response as read from upstream (`resp_head`,
+    /// the canonical bytes) to what the client received.
+    pub(crate) resp_diffs: Vec<Diff>,
     /// Interim (1xx) heads forwarded before the final response.
     pub(crate) interim: Vec<Bytes>,
     pub(crate) resp_body: CaptureResult,
@@ -358,6 +361,8 @@ impl Relay {
         // unchanged.
         let conn_info = self.client_info();
         let hold = handler.holds(&head, &conn_info, scope_state);
+        // Ties this request to its response for the response hooks.
+        let tag = ExchangeTag::next();
 
         // Buffer the body when it fits under the hold limit so it can be
         // edited while intercepting, unless the client is waiting for a
@@ -432,6 +437,9 @@ impl Relay {
                 conn: &conn_info,
                 scope_state,
                 editable,
+                tag,
+                tls: self.dest.tls,
+                port: self.dest.port,
             })
             .await;
 
@@ -592,9 +600,23 @@ impl Relay {
             req_cap.cut();
         }
 
-        // Response head.
-        if handler.on_response_head(&resp_head, &req.head) == Decision::Drop {
-            return Ok(Next::Close { linger: false });
+        // Response head. A handler that holds the response decides before
+        // any of it is forwarded; nothing is buffered yet, so the hold is on
+        // the head alone.
+        if handler.holds_response(tag, &resp_head, &req.head, scope_state) {
+            let decision = handler
+                .on_response(HeldResponse {
+                    head: &resp_head,
+                    req_head: &req.head,
+                    body: None,
+                    tag,
+                    scope_state,
+                    editable: false,
+                })
+                .await;
+            if decision == Decision::Drop {
+                return Ok(Next::Close { linger: false });
+            }
         }
         let status = resp_head.head().status_code(resp_head.bytes());
         self.resp_pump.set_limits(Some(limits.idle), Some(deadline));
@@ -733,6 +755,7 @@ impl Relay {
             diffs: req.diffs,
             req_body: req_cap.finish(),
             resp_head: None,
+            resp_diffs: Vec::new(),
             interim: Vec::new(),
             resp_body: CaptureResult::empty(),
             timing,

@@ -668,3 +668,111 @@ async fn read_until_close_split(rd: &mut tokio::net::tcp::ReadHalf<'_>) -> Vec<u
     .expect("connection closed in time");
     out
 }
+
+/// A held request names the real destination: TLS on and the upstream's
+/// port inside a MITM tunnel, TLS off and the absolute-form port on the
+/// plain path (send-to-repeater from a hold used to open as port 80, TLS off).
+#[tokio::test]
+async fn held_summary_carries_tls_and_port() {
+    use common::relay::{read_n, rig_with, Via};
+    for via in [Via::Plain, Via::Tls] {
+        let limits = ProxyLimits::default();
+        let intercept = Arc::new(Intercept::new(
+            &limits,
+            empty_scope(),
+            InterceptRules::default(),
+            Arc::new(Budget::new(limits.body_budget)),
+            Arc::new(TestSink::default()) as Arc<dyn ExchangeSink>,
+        ));
+        intercept.set_enabled(true);
+        let body = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".to_vec();
+        let r = rig_with(
+            via,
+            vec![body.clone()],
+            None,
+            &["u.test"],
+            loopback_config(),
+            Arc::clone(&intercept) as Arc<dyn Handler>,
+        )
+        .await;
+        let mut c = r.open("u.test").await;
+        let req = format!(
+            "{}\r\nHost: u.test\r\n\r\n",
+            r.start_line("GET", "u.test", "/t")
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        c.flush().await.unwrap();
+        let i = Arc::clone(&intercept);
+        wait_for("one held request", move || i.held().len() == 1).await;
+        let held = intercept.held();
+        assert_eq!(held[0].tls, via == Via::Tls, "{via:?}");
+        assert_eq!(held[0].port, r.port, "{via:?}");
+        intercept.forward(held[0].id, None).unwrap();
+        assert_eq!(read_n(&mut c, body.len()).await, body, "{via:?}");
+    }
+}
+
+/// Records the tag of each request and, for the response hooks, the tag
+/// they were called with; drops every response it is asked about.
+#[derive(Default)]
+struct TagProbe {
+    req_tags: std::sync::Mutex<Vec<crosswire_proxy::ExchangeTag>>,
+    resp_tags: std::sync::Mutex<Vec<crosswire_proxy::ExchangeTag>>,
+}
+
+impl Handler for TagProbe {
+    fn on_request<'a>(
+        &'a self,
+        req: crosswire_proxy::HeldRequest<'a>,
+    ) -> crosswire_proxy::BoxFuture<'a, crosswire_proxy::Decision> {
+        self.req_tags.lock().unwrap().push(req.tag);
+        Box::pin(async { crosswire_proxy::Decision::Forward })
+    }
+    fn holds_response(
+        &self,
+        tag: crosswire_proxy::ExchangeTag,
+        _resp: &crosswire_h1::RawMessage,
+        _req: &crosswire_h1::RawMessage,
+        _scope_state: ScopeState,
+    ) -> bool {
+        self.resp_tags.lock().unwrap().push(tag);
+        true
+    }
+    fn on_response<'a>(
+        &'a self,
+        resp: crosswire_proxy::HeldResponse<'a>,
+    ) -> crosswire_proxy::BoxFuture<'a, crosswire_proxy::Decision> {
+        self.resp_tags.lock().unwrap().push(resp.tag);
+        assert!(!resp.editable && resp.body.is_none(), "head-only hold");
+        Box::pin(async { crosswire_proxy::Decision::Drop })
+    }
+}
+
+/// The response hooks get the tag of the request they answer, and a
+/// response `Drop` closes the client before any response byte reaches it.
+#[tokio::test]
+async fn response_hooks_carry_the_request_tag_and_drop_closes() {
+    use common::relay::{read_close, rig_with, Via};
+    let probe = Arc::new(TagProbe::default());
+    let r = rig_with(
+        Via::Plain,
+        vec![b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".to_vec()],
+        None,
+        &["u.test"],
+        loopback_config(),
+        Arc::clone(&probe) as Arc<dyn Handler>,
+    )
+    .await;
+    let mut c = r.open("u.test").await;
+    let req = format!(
+        "{}\r\nHost: u.test\r\n\r\n",
+        r.start_line("GET", "u.test", "/t")
+    );
+    c.write_all(req.as_bytes()).await.unwrap();
+    c.flush().await.unwrap();
+    assert!(read_close(&mut c).await.is_empty(), "no response byte sent");
+    let req_tags = probe.req_tags.lock().unwrap().clone();
+    let resp_tags = probe.resp_tags.lock().unwrap().clone();
+    assert_eq!(req_tags.len(), 1);
+    assert_eq!(resp_tags, vec![req_tags[0], req_tags[0]]);
+}

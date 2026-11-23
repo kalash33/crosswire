@@ -115,6 +115,10 @@ pub struct HeldSummary {
     pub editable: bool,
     /// When the request was first held.
     pub held_since: Instant,
+    /// Whether the upstream connection speaks TLS.
+    pub tls: bool,
+    /// The upstream port the request goes to.
+    pub port: u16,
 }
 
 /// Why a [`forward`](Intercept::forward) or [`drop`](Intercept::drop) call
@@ -161,6 +165,8 @@ struct Held {
     size: usize,
     editable: bool,
     held_since: Instant,
+    tls: bool,
+    port: u16,
     /// The original head bytes (the baseline for an edit diff).
     head: Bytes,
     /// The original body bytes, if buffered (the baseline for an edit diff).
@@ -179,6 +185,8 @@ impl Held {
             size: self.size,
             editable: self.editable,
             held_since: self.held_since,
+            tls: self.tls,
+            port: self.port,
         }
     }
 }
@@ -466,6 +474,8 @@ impl Handler for Intercept {
                 size: req.body.map_or(0, Bytes::len),
                 editable: req.editable,
                 held_since: Instant::now(),
+                tls: req.tls,
+                port: req.port,
                 head: req.head.bytes().clone(),
                 body: req.body.cloned(),
                 tx,
@@ -504,10 +514,6 @@ impl Handler for Intercept {
                 }
             }
         })
-    }
-
-    fn on_response_head(&self, _resp: &RawMessage, _req: &RawMessage) -> Decision {
-        Decision::Forward
     }
 }
 

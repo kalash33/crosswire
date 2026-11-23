@@ -173,6 +173,7 @@ impl Recorder {
             diffs,
             mut req_body,
             resp_head,
+            resp_diffs,
             interim,
             mut resp_body,
             timing,
@@ -209,6 +210,7 @@ impl Recorder {
                 diags.extend(resp_body_diags);
                 Some(
                     Message::http1_raw(&head, resp_body.body(), info)
+                        .with_diffs(resp_diffs)
                         .with_diagnostics(diags)
                         .with_interim(interim),
                 )
@@ -441,6 +443,85 @@ mod tests {
         // After stop, records are dropped quietly.
         rec.submit(exchange());
         assert_eq!(sink.exchanges.lock().unwrap().len(), 3);
+    }
+
+    /// A sink that keeps every exchange it is given.
+    #[derive(Default)]
+    struct KeepSink {
+        exchanges: Mutex<Vec<Exchange>>,
+    }
+
+    impl ExchangeSink for KeepSink {
+        fn submit(&self, exchange: Exchange) -> Result<(), SinkError> {
+            self.exchanges.lock().unwrap().push(exchange);
+            Ok(())
+        }
+
+        fn submit_marker(&self, _marker: Marker) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    fn head(bytes: &'static [u8], cfg: &ParserConfig, request: bool) -> RawMessage {
+        let mut parser = if request {
+            Parser::request(cfg)
+        } else {
+            Parser::response(cfg, crosswire_h1::ResponseContext::for_method(b"GET"))
+        };
+        match parser.feed(bytes).unwrap().event {
+            Progress::Head(h) => h,
+            other => panic!("not a head: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_diffs_are_recorded() {
+        use crate::capture::CaptureResult;
+        use bytes::Bytes;
+        use crosswire_core::{ChangeOp, ChangeReason, Span};
+        use crosswire_model::{Diff, ExchangeState, ScopeState, Timing};
+
+        let cfg = ParserConfig::default();
+        let sink = Arc::new(KeepSink::default());
+        let (rec, thread) = Recorder::start(
+            Arc::clone(&sink) as Arc<dyn ExchangeSink>,
+            Arc::new(Counters::default()),
+            cfg,
+        )
+        .unwrap();
+        let req_head = head(b"GET / HTTP/1.1\r\nHost: u.test\r\n\r\n", &cfg, true);
+        let resp_head = head(b"HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n", &cfg, false);
+        let resp_diff = Diff::new(
+            ChangeOp::Replace,
+            Span::new(22, 23),
+            Bytes::from_static(b"1"),
+            Bytes::from_static(b"2"),
+            ChangeReason::MatchReplace {
+                rule: "01JD0000000000000000000000".into(),
+            },
+        );
+        rec.record(ExchangeDraft {
+            req_rewritten: req_head.bytes().clone(),
+            req_head,
+            diffs: Vec::new(),
+            req_body: CaptureResult::empty(),
+            resp_head: Some(resp_head),
+            resp_diffs: vec![resp_diff.clone()],
+            interim: Vec::new(),
+            resp_body: CaptureResult::empty(),
+            timing: Timing::default(),
+            info: ConnectionInfo::new("u.test", 80),
+            state: ExchangeState::Received,
+            generated: None,
+            body_diagnostics: (Vec::new(), Vec::new()),
+            scope_state: ScopeState::Empty,
+        });
+        thread.stop().await;
+        let kept = sink.exchanges.lock().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].request().diffs().is_empty());
+        let response = kept[0].response().expect("a response was recorded");
+        assert_eq!(response.diffs(), &[resp_diff]);
     }
 
     #[test]

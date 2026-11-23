@@ -47,9 +47,12 @@ The `crosswire` binary that wires this crate to the store is
   inside a tunnel as the end of HTTP: the connection becomes an opaque tunnel
   and a `Tunnel` exchange records the byte counts (reason `Undelimitable` or
   `Ws`).
-- Calls a `Handler` on the request path (`on_request`, asynchronous) and at
-  the response head (`on_response_head`, synchronous). `Decision` is
-  `Forward`, `Drop`, `Modify { head, body, changes }` or `Respond504`. The
+- Calls a `Handler` on the request path (`holds`, then `on_request`,
+  asynchronous) and at the final response head (`holds_response`, then
+  `on_response`, asynchronous, only when `holds_response` says so). Both
+  sides of an exchange carry the same `ExchangeTag`. `Decision` is
+  `Forward`, `Drop`, `Modify { head, body, changes }` or `Respond504`
+  (requests only). The
   built-in `Intercept` handler holds a request (and its body up to
   `intercept_hold`) for an operator to forward unchanged, edit-and-forward,
   or drop; see **Request intercept** below.
@@ -80,7 +83,7 @@ The `crosswire` binary that wires this crate to the store is
 | `ProxyConfig`, `ProxyAuth` | the bind address, `allow_non_loopback`, optional Basic credentials, `passthrough` and `accept_invalid_cert` host lists, and the limits; `validate()` |
 | `ProxyDeps` | the leaf issuer, the CA as DER, PEM and SPKI pin (served by the info page), the `Transport`, the `ExchangeSink`, the `Handler`, the `scope` (`Arc<RwLock<Compiled>>`) |
 | `ProxyLimits`, `ProxyLimitsBuilder` | every limit below, built from the spec defaults |
-| `Handler`, `Decision`, `HeldRequest`, `NoopHandler` | `holds`, `on_request` (async, body-aware), `on_response_head`; `Forward`, `Drop`, `Modify { head, body, changes }`, `Respond504`; `#[non_exhaustive]` |
+| `Handler`, `Decision`, `HeldRequest`, `HeldResponse`, `ExchangeTag`, `NoopHandler` | `holds`, `on_request` (async, body-aware), `holds_response`, `on_response` (async; defaults never hold); `Forward`, `Drop`, `Modify { head, body, changes }`, `Respond504`; `#[non_exhaustive]` |
 | `Intercept`, `InterceptRules`, `Overflow`, `OnTimeout`, `HeldSummary`, `EditedBytes`, `InterceptError` | the request-intercept service (a `Handler`) and its types |
 | `Budget` | the shared in-flight body budget (the server builds one and hands it to both the proxy and the `Intercept`) |
 | `Counters` | atomic counts: `accepted`, `refused_max_connections`, `refused_per_ip`, `refused_pending_connect`, `auth_failures`, `handshake_rejections`, `tunnels`, `exchanges`, `sink_full` |

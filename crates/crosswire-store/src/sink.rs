@@ -301,7 +301,8 @@ impl ExchangeSink for StoreSink {
 /// Queue bytes charged for a marker whose JSON cannot be measured.
 const MARKER_SIZE_FALLBACK: usize = 256;
 
-/// An exchange's queue cost: its message bytes plus 1 KiB.
+/// An exchange's queue cost: its message bytes (head, inline body, and the
+/// `before` and `after` bytes of every diff) plus 1 KiB.
 fn approx_size(ex: &Exchange) -> usize {
     let msg = |m: &Message| {
         let head = match m.head() {
@@ -313,7 +314,53 @@ fn approx_size(ex: &Exchange) -> usize {
             Body::Inline { bytes, .. } => bytes.len(),
             _ => 0,
         };
-        head + body
+        let diffs: usize = m
+            .diffs()
+            .iter()
+            .map(|d| d.before().len() + d.after().len())
+            .sum();
+        head + body + diffs
     };
     1024 + msg(ex.request()) + ex.response().map_or(0, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::approx_size;
+    use bytes::Bytes;
+    use crosswire_core::{ChangeOp, ChangeReason, Span};
+    use crosswire_model::{
+        Body, ConnectionInfo, Diff, Exchange, Fidelity, FramingRecord, Head, Message, MessageKind,
+    };
+
+    fn message(diffs: Vec<Diff>) -> Message {
+        Message::new(
+            MessageKind::Normalized,
+            Fidelity::Normalized,
+            Head::Normalized { map: Vec::new() },
+            FramingRecord::None,
+            Body::None,
+            ConnectionInfo::new("u.test", 80),
+        )
+        .with_diffs(diffs)
+    }
+
+    fn diff(before: usize, after: usize) -> Diff {
+        Diff::new(
+            ChangeOp::Replace,
+            Span::new(0, u32::try_from(after).unwrap()),
+            Bytes::from(vec![b'b'; before]),
+            Bytes::from(vec![b'a'; after]),
+            ChangeReason::InterceptEdit,
+        )
+    }
+
+    #[test]
+    fn approx_size_counts_diffs() {
+        let bare = approx_size(&Exchange::new(message(Vec::new())));
+        assert_eq!(bare, 1024);
+        let mut ex = Exchange::new(message(vec![diff(10, 20), diff(3, 0)]));
+        ex.set_response(message(vec![diff(100, 7)]));
+        assert_eq!(approx_size(&ex), 1024 + 10 + 20 + 3 + 100 + 7);
+    }
 }

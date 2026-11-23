@@ -133,6 +133,18 @@ maintainer gate** — it is reported only, not asserted. Four back-to-back runs
 gave p99 deltas of 2.48 / 3.24 / 4.57 / 3.10 ms (high run-to-run variance)
 while p50 held ~1.8 ms.
 
+### 0.2 before/after ledger (no-rules, no-hold path)
+
+0.2's own budget for the no-rules, no-hold path is **±0.05 ms of the
+before-median** (on top of the asserted < 2 ms). Same machine, AC power, Low
+Power Mode off, each run alone with `CROSSWIRE_PERF_ASSERT=1`; the test binary
+is built first so no run follows a cold release build.
+
+| build | p50 delta runs (µs) | median | throughput (MITM) | notes |
+|---|---|---|---|---|
+| **0.2 baseline**: `8e8c99e` (proxy sources as at `bf69ed5`), 2026-11-24 | 1064 / 1070 / 1618 | **1070** | 31,043 req/s | a first run straight after the cold release build gave 2072 (proxy at half its later rate) and is excluded |
+| after 0.2 T1 (response hold hook, exchange tag, response diffs) | 1053 / 1111 / 1177 | **1111** (+41) | 36,596 req/s | within ±0.05 ms; every run < 2 ms |
+
 Why the p99 is not the bound here: this is an *in-process, closed-loop*
 measurement — the load generator, the proxy and the TLS upstream all share one
 4-worker Tokio runtime on an 8-core box, driven back-to-back (max-rate), and
