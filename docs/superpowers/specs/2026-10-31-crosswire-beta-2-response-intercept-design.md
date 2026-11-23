@@ -1,3 +1,5 @@
+> **Superseded by** [the 0.2 response intercept and match-and-replace design](2026-11-23-crosswire-0-2-response-intercept-match-replace-design.md). Part A of that spec keeps §3 to §7 of this document as its base design and lists the changes in its §3.6. This beta-2 design was never built.
+
 # Crosswire beta-2: response intercept — design spec
 
 > **Status:** second of three beta sub-plans (§14 "beta — daily tools"); beta-1 (tags/notes +

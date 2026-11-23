@@ -146,8 +146,10 @@ The keys `crosswire serve` and the API use today:
 | `scope` | the scope document as JSON (`include` and `exclude` rule lists, see the [`crosswire-scope` README](../crates/crosswire-scope/README.md)), written by `PUT /api/v1/scope` and loaded when `serve` opens the project; an unparseable value is ignored with a warning and the scope starts empty |
 | `enforce_scope_strictly` | `true` or `false`, written by `PUT /api/v1/settings/enforce_scope_strictly`; `serve` enforces strictly when it is `true` or `--enforce-scope-strictly` is given |
 | `proxy_bind` | the proxy's bound address, recorded by `serve` at startup so `crosswire browser` can find it |
+| `match_replace` | the match-and-replace rules document as JSON (see [Match-and-replace rules document](#match-and-replace-rules-document)), written by the rules API and loaded when `serve` opens the project; a value that does not parse is logged, the proxy starts with no rules and the stored value is kept untouched |
+| `intercept_rules` | the intercept rules (which requests and responses are held) as JSON, the same shape as the API's `RulesDto`, written by the intercept rules API and loaded when `serve` opens the project; an unparseable value is ignored with a warning and the defaults apply |
 
-Intercept rules and the intercept on/off state are not stored; intercept starts disabled with default rules on every run.
+The intercept rules are stored under `intercept_rules` and the match-and-replace rules under `match_replace`. The intercept on/off state is not stored: intercept starts disabled on every run. A build that predates a key ignores it, so neither key needs a migration or a `user_version` change.
 
 `tokens` (`WITHOUT ROWID`), API tokens:
 
@@ -203,7 +205,7 @@ This section is the published schema of the JSON that `crosswire-model` writes i
 
 - **`type`-tagged** families are objects with a `"type"` key naming the variant: `StartLineSpans`, `FramingRecord`, `Head`, `Body`, `ChainResult` and `Event`. Their `type` codes are kebab-case.
 - Every other enum is a **plain string** (its code). Codes are kebab-case, except `Severity` and `DiagnosticCode`, which are snake_case.
-- `ChangeReason` is the one mixed case: a unit reason is a plain string (`"hop-by-hop"`), a reason with data is a single-key object (`{"match-replace":{"rule":"strip-x"}}`, `{"intruder-position":3}`, `{"custom":"text"}`).
+- `ChangeReason` is the one mixed case: a unit reason is a plain string (`"hop-by-hop"`), a reason with data is a single-key object (`{"match-replace":{"rule":"01JD…"}}`, `{"intruder-position":3}`, `{"custom":"text"}`).
 
 ### Codes
 
@@ -217,7 +219,7 @@ This section is the published schema of the JSON that `crosswire-model` writes i
 | `ScopeState` | kebab-case string | `in`, `out`, `empty`, `host-mismatch`, `unknown` |
 | `NamespaceKind` | kebab-case string | `history`, `repeater`, `intruder`, `unknown` |
 | `ChangeOp` | kebab-case string | `insert`, `delete`, `replace`, `unknown` |
-| `ChangeReason` | kebab-case string or single-key object | `hop-by-hop`, `content-length`, `intercept-edit`, `match-replace` (`{"rule": string}`), `intruder-position` (integer), `custom` (string), `unknown` |
+| `ChangeReason` | kebab-case string or single-key object | `hop-by-hop`, `content-length`, `intercept-edit`, `match-replace` (`{"rule": string}`, the rule's ULID), `intruder-position` (integer), `custom` (string), `unknown` |
 | `EncodingHint` | kebab-case string | `indexed`, `literal-with-indexing`, `literal-without-indexing`, `never-indexed`, `unknown` |
 | `Severity` | snake_case string | `info`, `warning`, `error`, `unknown` |
 | `DiagnosticCode` | snake_case string | `duplicate_content_length`, `conflicting_framing`, `obs_fold`, `bare_lf`, `bare_cr`, `whitespace_before_colon`, `trailing_space_in_name`, `leading_whitespace_before_start_line`, `non_canonical_header_case`, `invalid_token_char_in_name`, `invalid_char_in_value`, `missing_host`, `duplicate_host`, `absolute_form_target`, `chunk_extension_present`, `trailer_present`, `chunk_size_leading_zeros`, `invalid_chunk_size`, `content_length_non_numeric`, `content_length_leading_plus`, `unknown_transfer_coding`, `body_after_no_body_status`, `expect_100_continue`, `http_0_9_request`, `version_unusual`, `chunk_size_whitespace`, `unknown` |
@@ -244,7 +246,48 @@ A field absent from the JSON reads as its default: `Head::Http1Raw.parser_versio
 
 ### Top-level `Message` keys
 
-Existing keys: `kind`, `fidelity`, `head`, `framing`, `diagnostics`, `body`, `diffs`, `connection` and `interim` (an array of base64 strings, default `[]`). Reserved for future use, not yet written and ignored by readers today: `truncation` and `error_detail`. A future version may add them; no other use of those names is permitted.
+Existing keys: `kind`, `fidelity`, `head`, `framing`, `diagnostics`, `body`, `diffs`, `connection` and `interim` (an array of base64 strings, default `[]`).
+
+`diffs` is an ordered list of changes (`span`, `op`, `before`, `after`, `reason`) that transform the bytes the proxy received into the bytes it sent, in travel direction, over the message's `head` followed by `body`. The canonical message is always the bytes on the proxy's upstream side: for a response, the bytes read from the server; for a request, the bytes written to the server. A **response** replays its diffs forward from the canonical bytes: in list order, at `span.start`, replace the `before.len()` bytes (equal to `before`) with `after`, which gives the bytes the browser received. A **request** undoes them: in reverse list order, at `span.start`, replace `after` with `before`, which gives the bytes the browser sent. Body spans address the recorded body bytes, which for a chunked body are the wire form, so a modified chunked body is one whole-body `replace`. Reasons are existing codes: `match-replace` (the rule's id), `intercept-edit`, `content-length`, `hop-by-hop`, `custom`. A message whose diffs passed the 1 MiB cap ends with one `custom` change `diffs-truncated` with empty bytes. See [ADR-0008](adr/0008-proxy-rewrite-pipeline-and-response-diffs.md). Before 0.2 only requests carried diffs; response `diffs` default to `[]`, and nothing about the schema changed (`schema_version` stays 2).
+
+Legacy note: the request-head rewrite that runs on forward (reasons `hop-by-hop` and the `custom` codes `absolute-form` and `host-from-target`) gives several of its spans in the *original* head's coordinates, not sequential ones, so a project written by 0.1.x or 0.2 cannot be undone by the sequential rule above when one rewrite both replaces an absolute-form target and inserts `Host`. This is documented and not changed; the writer is fixed when the first consumer that applies diffs ships. Reserved for future use, not yet written and ignored by readers today: `truncation` and `error_detail`. A future version may add them; no other use of those names is permitted.
+
+## Match-and-replace rules document
+
+The settings key `match_replace` holds, and the rules import and export endpoints read and write, one JSON document. It is additive: a new settings key, no table or `user_version` change.
+
+```json
+{ "format": "crosswire.match-replace", "version": 1, "enabled": true,
+  "rules": [ { "id": "01JD…", "name": "Strip CSP", "enabled": true,
+               "target": "response-header",
+               "match": { "type": "regex", "pattern": "^Content-Security-Policy:.*$", "case_insensitive": true },
+               "replace": "", "applies_to": "in-scope", "comment": "" } ] }
+```
+
+- `enabled` at the top is the master switch. `rules` is ordered; rule *k* sees the output of rule *k-1*, and a rule never runs on its own output.
+- `id` is a ULID, stable across edits. It is what a recorded `match-replace` change names (see [Top-level `Message` keys](#top-level-message-keys)).
+- `target` is one of `request-first-line`, `request-header`, `request-body`, `response-first-line`, `response-header`, `response-body`. `match.type` is `literal` or `regex` (`regex::bytes`, no look-around or backreferences). `applies_to` is `in-scope` (the default: scope state `in` or `empty`) or `all`. Codes are kebab-case.
+- `replace` is a template: `$$` is a literal `$`, `$N` and `${N}` (0 to 99) insert capture group *N* (in a literal rule only `$0` exists), and any other `$` is literal. `${name}` is reserved for a later version and is refused. A header or first-line replacement may not contain CR or LF.
+- Unknown fields are ignored. A rule with an unknown `target` or `match.type` loads disabled and is shown as unsupported; it does not fail the document. A `version` above 1 is refused and the stored value is kept untouched.
+
+Limits, checked at validation and at apply time:
+
+| limit | value |
+|---|---|
+| rules per document | 256 |
+| import body | 1 MiB |
+| pattern | 4 KiB |
+| replacement | 64 KiB |
+| name | 128 bytes |
+| comment | 1 KiB |
+| compiled size per regex (`size_limit`) | 1 MiB (`dfa_size_limit` 2 MiB, `nest_limit` 64) |
+| compiled size of the whole set | 16 MiB |
+| hits per rule per message | 10,000 |
+| body output | at most `max(input, hold limit)` plus 1 MiB |
+| head output | the parser's head limit (64 KiB) |
+| diffs recorded per message | 1 MiB of `before` plus `after` bytes |
+
+A rule whose output breaks a limit, or whose edited head no longer parses, is skipped for that message (fail-open) and counted; traffic is never dropped for it.
 
 ## Lock file
 
