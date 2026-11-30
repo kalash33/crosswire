@@ -44,5 +44,6 @@ pub use auth::{Scope, Scopes};
 pub use error::{ApiError, ApiResult};
 pub use openapi::document;
 pub use preview_token::{mint, verify, PreviewKey, PreviewTokenError};
+pub use routes::intercept::RulesDto;
 pub use session::SessionStore;
 pub use tokens::{token_hash, BootstrapStore};

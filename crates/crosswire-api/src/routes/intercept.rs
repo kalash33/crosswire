@@ -1,5 +1,6 @@
-//! Intercept routes: inspect and configure the hold queue, and resolve held
-//! requests by forwarding (unchanged or edited), dropping, or releasing all.
+//! Intercept routes: inspect and configure the hold queue (the rules persist
+//! in the `intercept_rules` setting), and resolve held requests and
+//! responses by forwarding (unchanged or edited), dropping, or releasing all.
 
 use crate::extract::{Json, Path};
 use axum::extract::State;
@@ -9,11 +10,13 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use bytes::Bytes;
 use crosswire_proxy::{
-    EditedBytes, HeldSummary, Intercept, InterceptError, InterceptRules, OnTimeout, Overflow,
+    EditedBytes, HeldKind, HeldSummary, Intercept, InterceptError, InterceptRules, OnTimeout,
+    Overflow, ResponseOnTimeout,
 };
 use http::header::CONTENT_TYPE;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
+use std::sync::PoisonError;
 use utoipa::ToSchema;
 
 use crate::app::AppState;
@@ -21,17 +24,49 @@ use crate::auth::{AuthCtx, Scope};
 use crate::error::{ApiError, ApiResult};
 use crate::routes::parse_ulid;
 
-/// The intercept rules, over the wire.
-#[derive(Serialize, Deserialize, ToSchema)]
+/// The settings key the intercept rules persist under, as [`RulesDto`] JSON.
+/// `crosswire serve` reads the same key at startup.
+const SETTING_INTERCEPT_RULES: &str = "intercept_rules";
+
+/// The intercept rules, over the wire (and, as JSON, in the
+/// `intercept_rules` setting).
+///
+/// The response fields are optional on the way in and take their defaults
+/// when absent, so a 0.1.x client that sends only the request fields keeps
+/// working.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RulesDto {
     /// Path extensions never held (without the dot).
     pub skip_extensions: Vec<String>,
-    /// Skip out-of-scope requests.
+    /// Skip out-of-scope requests and their responses.
     pub skip_out_of_scope: bool,
     /// `forward-newest` or `forward-oldest` on a full queue.
     pub overflow: String,
-    /// `forward` or `respond-504` on a hold timeout.
+    /// `forward` or `respond-504` on a request hold timeout.
     pub on_timeout: String,
+    /// Response media type prefixes never held by rule, matched without
+    /// case (`image/` skips `image/png`). Defaults to images, fonts, audio,
+    /// video, CSS and JavaScript.
+    #[serde(default = "default_skip_mime_types")]
+    pub skip_mime_types: Vec<String>,
+    /// Hold every response that is not skipped, not only those asked for
+    /// with `intercept_response`. Defaults to `false`.
+    #[serde(default)]
+    pub hold_responses: bool,
+    /// `forward` or `drop` on a response hold timeout. Defaults to
+    /// `forward`.
+    #[serde(default = "default_response_on_timeout")]
+    pub response_on_timeout: String,
+}
+
+/// The default `skip_mime_types`, from the proxy's defaults.
+fn default_skip_mime_types() -> Vec<String> {
+    InterceptRules::default().skip_mime_types
+}
+
+/// The default `response_on_timeout`.
+fn default_response_on_timeout() -> String {
+    "forward".to_string()
 }
 
 impl From<InterceptRules> for RulesDto {
@@ -51,13 +86,26 @@ impl From<InterceptRules> for RulesDto {
                 _ => "forward",
             }
             .to_string(),
+            skip_mime_types: r.skip_mime_types,
+            hold_responses: r.hold_responses,
+            response_on_timeout: match r.response_on_timeout {
+                ResponseOnTimeout::Forward => "forward",
+                ResponseOnTimeout::Drop => "drop",
+                _ => "forward",
+            }
+            .to_string(),
         }
     }
 }
 
 impl RulesDto {
     /// Converts to the proxy rules, rejecting unknown enum spellings.
-    fn into_rules(self) -> Result<InterceptRules, ApiError> {
+    ///
+    /// # Errors
+    ///
+    /// A `400 bad_rules` [`ApiError`] naming the unknown `overflow`,
+    /// `on_timeout` or `response_on_timeout` spelling.
+    pub fn into_rules(self) -> Result<InterceptRules, ApiError> {
         let overflow = match self.overflow.as_str() {
             "forward-newest" => Overflow::ForwardNewest,
             "forward-oldest" => Overflow::ForwardOldest,
@@ -78,44 +126,74 @@ impl RulesDto {
                 ))
             }
         };
-        // The response fields are not in the DTO yet (0.2 Task 4): they
-        // keep their defaults, so responses are held only on demand.
+        let response_on_timeout = match self.response_on_timeout.as_str() {
+            "forward" => ResponseOnTimeout::Forward,
+            "drop" => ResponseOnTimeout::Drop,
+            other => {
+                return Err(ApiError::bad_request(
+                    "bad_rules",
+                    format!("unknown response_on_timeout: {other}"),
+                ))
+            }
+        };
         Ok(InterceptRules {
             skip_extensions: self.skip_extensions,
             skip_out_of_scope: self.skip_out_of_scope,
             overflow,
             on_timeout,
-            ..InterceptRules::default()
+            skip_mime_types: self.skip_mime_types,
+            hold_responses: self.hold_responses,
+            response_on_timeout,
         })
     }
 }
 
-/// One held request.
+/// One held request or response.
 #[derive(Serialize)]
 pub struct HeldDto {
     /// The hold id.
     pub id: String,
+    /// `request` or `response`.
+    pub kind: &'static str,
     /// The addressed host.
     pub host: String,
     /// The request method.
     pub method: String,
     /// The request target.
     pub path: String,
-    /// The buffered body size.
+    /// A response's status code; absent for a request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// A response's `Content-Encoding` value; absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_encoding: Option<String>,
+    /// The buffered body size (de-chunked for a response).
     pub size: usize,
-    /// Whether the request may be edited.
+    /// Whether the entry may be edited.
     pub editable: bool,
+    /// Whether the upstream connection speaks TLS.
+    pub tls: bool,
+    /// The upstream port.
+    pub port: u16,
 }
 
 impl From<HeldSummary> for HeldDto {
     fn from(h: HeldSummary) -> HeldDto {
         HeldDto {
             id: h.id.to_string(),
+            kind: match h.kind {
+                HeldKind::Request => "request",
+                HeldKind::Response => "response",
+            },
             host: h.host,
             method: h.method,
             path: h.path,
+            status: h.status,
+            content_encoding: h.content_encoding,
             size: h.size,
             editable: h.editable,
+            tls: h.tls,
+            port: h.port,
         }
     }
 }
@@ -127,7 +205,7 @@ pub struct InterceptStatus {
     pub enabled: bool,
     /// The current rules.
     pub rules: RulesDto,
-    /// The held requests, oldest first.
+    /// The held requests and responses, oldest first.
     pub held: Vec<HeldDto>,
 }
 
@@ -141,10 +219,14 @@ pub struct EnabledBody {
 /// The `POST /intercept/held/{id}/forward` body.
 #[derive(Deserialize, ToSchema)]
 pub struct ForwardBody {
-    /// A replacement request head, base64 (standard).
+    /// A replacement head (request or response), base64 (standard).
     pub head: Option<String>,
-    /// A replacement request body, base64 (standard).
+    /// A replacement body, base64 (standard).
     pub body: Option<String>,
+    /// For a held request: also hold its response, once. `true` on a held
+    /// response is `400 not_a_request`. Absent means `false`.
+    #[serde(default)]
+    pub intercept_response: Option<bool>,
 }
 
 /// The current intercept status.
@@ -197,7 +279,7 @@ pub async fn put_enabled(
     put,
     path = "/api/v1/intercept/rules",
     responses(
-        (status = 200, description = "Rules replaced"),
+        (status = 200, description = "Rules replaced and persisted"),
         (status = 400, description = "Unknown rule spelling")
     )
 )]
@@ -208,8 +290,22 @@ pub async fn put_rules(
 ) -> ApiResult<StatusCode> {
     ctx.scopes.require(Scope::Admin)?;
     let rules = body.into_rules()?;
+    // Serialize the normalized rules before the swap, so a serialize
+    // failure cannot leave the live rules changed but unpersisted.
+    let serialized = serde_json::to_string(&RulesDto::from(rules.clone()))
+        .map_err(|e| ApiError::internal(format!("serializing the rules: {e}")))?;
     state.intercept.set_rules(rules);
     let _ = state.store.audit(&ctx.actor, "intercept.rules", "", "ok");
+    // Persist them so a restart loads them (the server reads this same
+    // setting at startup). The on/off state is deliberately not persisted.
+    let persisted = state
+        .control
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .setting_put(SETTING_INTERCEPT_RULES, &serialized);
+    if let Err(e) = persisted {
+        tracing::warn!(key = SETTING_INTERCEPT_RULES, error = %e, "intercept rules applied but not persisted; they will revert on restart");
+    }
     Ok(StatusCode::OK)
 }
 
@@ -237,12 +333,13 @@ fn map_err(e: InterceptError) -> ApiError {
     }
 }
 
-/// Forwards a held request, unchanged or with edited bytes.
+/// Forwards a held request or response, unchanged or with edited bytes.
 #[utoipa::path(
     post,
     path = "/api/v1/intercept/held/{id}/forward",
     responses(
         (status = 200, description = "Forwarded"),
+        (status = 400, description = "intercept_response on a held response"),
         (status = 404, description = "Not held"),
         (status = 409, description = "Not editable"),
         (status = 422, description = "Edited bytes do not parse")
@@ -282,7 +379,7 @@ pub async fn forward_held(
     };
     state
         .intercept
-        .forward(id, edited, false)
+        .forward(id, edited, body.intercept_response.unwrap_or(false))
         .map_err(map_err)?;
     Ok(StatusCode::OK)
 }
@@ -334,7 +431,7 @@ pub async fn get_held_bytes(
     Ok((StatusCode::OK, headers, bytes))
 }
 
-/// Drops a held request, closing its client connection.
+/// Drops a held request or response, closing its client connection.
 #[utoipa::path(
     post,
     path = "/api/v1/intercept/held/{id}/drop",
@@ -356,7 +453,7 @@ pub async fn drop_held(
     Ok(StatusCode::OK)
 }
 
-/// Forwards every held request unchanged.
+/// Forwards every held request and response unchanged.
 #[utoipa::path(
     post,
     path = "/api/v1/intercept/forward-all",

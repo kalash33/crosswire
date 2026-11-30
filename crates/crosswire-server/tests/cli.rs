@@ -1277,3 +1277,114 @@ async fn app_closes_the_store_before_stopping_a_stubborn_browser() {
     }
     drop(assert_closed_cleanly(&project));
 }
+
+/// `GET /api/v1/intercept` on a running `serve`, as JSON.
+async fn intercept_status(api: SocketAddr, cookie: &str) -> serde_json::Value {
+    let read = [("Cookie", cookie), ("Sec-Fetch-Site", "same-origin")];
+    let (s, _, b) = http(api, "GET", "/api/v1/intercept", &read, None).await;
+    assert_eq!(s, 200, "get intercept: {}", String::from_utf8_lossy(&b));
+    serde_json::from_slice(&b).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn intercept_rules_survive_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("proj");
+    let ca_dir = tmp.path().join("ca");
+    let p = project.to_str().unwrap();
+    let cad = ca_dir.to_str().unwrap();
+
+    // First run: replace the rules and turn intercept on, then stop.
+    let set = {
+        let mut child = Reap(spawn_serve(p, cad));
+        let startup = tokio::task::block_in_place(|| wait_serve_startup(&mut child.0));
+        let api = startup.api;
+        let cookie = api_session(api, &token_from_bootstrap_line(&startup.bootstrap_line)).await;
+        let admin = [
+            ("Cookie", cookie.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/json"),
+        ];
+        let rules = br#"{"skip_extensions":["svg"],"skip_out_of_scope":false,"overflow":"forward-oldest","on_timeout":"respond-504","skip_mime_types":["font/"],"hold_responses":true,"response_on_timeout":"drop"}"#;
+        let (s, _, b) = http(api, "PUT", "/api/v1/intercept/rules", &admin, Some(rules)).await;
+        assert_eq!(s, 200, "put rules: {}", String::from_utf8_lossy(&b));
+        let (s2, _, _) = http(
+            api,
+            "PUT",
+            "/api/v1/intercept/enabled",
+            &admin,
+            Some(br#"{"enabled":true}"#),
+        )
+        .await;
+        assert_eq!(s2, 200, "enable intercept");
+        let set = intercept_status(api, &cookie).await["rules"].clone();
+        sigint_and_wait(&mut child.0);
+        set
+    };
+    assert_eq!(set["hold_responses"], true, "{set}");
+
+    // Second run over the same project: the rules survived, the on/off
+    // state did not (intercept always starts disabled).
+    {
+        let mut child = Reap(spawn_serve(p, cad));
+        let startup = tokio::task::block_in_place(|| wait_serve_startup(&mut child.0));
+        let api = startup.api;
+        let cookie = api_session(api, &token_from_bootstrap_line(&startup.bootstrap_line)).await;
+        let v = intercept_status(api, &cookie).await;
+        assert_eq!(
+            v["rules"], set,
+            "the intercept rules did not survive the restart"
+        );
+        assert_eq!(v["enabled"], false, "intercept must start disabled");
+        sigint_and_wait(&mut child.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn corrupt_intercept_rules_start_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("proj");
+    let ca_dir = tmp.path().join("ca");
+
+    // A fresh run gives the default rules to compare against.
+    let defaults = {
+        let mut child = Reap(spawn_serve(
+            project.to_str().unwrap(),
+            ca_dir.to_str().unwrap(),
+        ));
+        let startup = tokio::task::block_in_place(|| wait_serve_startup(&mut child.0));
+        let api = startup.api;
+        let cookie = api_session(api, &token_from_bootstrap_line(&startup.bootstrap_line)).await;
+        let rules = intercept_status(api, &cookie).await["rules"].clone();
+        sigint_and_wait(&mut child.0);
+        rules
+    };
+
+    // Two kinds of bad stored value: not JSON, and JSON with an unknown
+    // spelling. Either way serve starts, with the default rules.
+    for bad in [
+        "{not json",
+        r#"{"skip_extensions":[],"skip_out_of_scope":true,"overflow":"sideways","on_timeout":"forward"}"#,
+    ] {
+        {
+            let store = assert_closed_cleanly(&project);
+            let control = store.control().unwrap();
+            control.setting_put("intercept_rules", bad).unwrap();
+            drop(control);
+            store.close().unwrap();
+        }
+        let mut child = Reap(spawn_serve(
+            project.to_str().unwrap(),
+            ca_dir.to_str().unwrap(),
+        ));
+        let startup = tokio::task::block_in_place(|| wait_serve_startup(&mut child.0));
+        let api = startup.api;
+        let cookie = api_session(api, &token_from_bootstrap_line(&startup.bootstrap_line)).await;
+        let v = intercept_status(api, &cookie).await;
+        assert_eq!(
+            v["rules"], defaults,
+            "a bad stored value ({bad}) must start with defaults"
+        );
+        sigint_and_wait(&mut child.0);
+    }
+}

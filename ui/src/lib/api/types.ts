@@ -50,6 +50,8 @@ export interface EnabledBody {
 export interface ForwardBody {
   body?: string | null;
   head?: string | null;
+  /** On a held request: also hold its response, once. `true` on a held response is 400 `not_a_request`. */
+  intercept_response?: boolean | null;
 }
 
 /** The health response body. */

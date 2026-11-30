@@ -450,7 +450,7 @@
     },
     "/api/v1/intercept/forward-all": {
       "post": {
-        "summary": "Forwards every held request unchanged.",
+        "summary": "Forwards every held request and response unchanged.",
         "operationId": "forward_all",
         "responses": {
           "200": {
@@ -461,7 +461,7 @@
     },
     "/api/v1/intercept/held/{id}/drop": {
       "post": {
-        "summary": "Drops a held request, closing its client connection.",
+        "summary": "Drops a held request or response, closing its client connection.",
         "operationId": "drop_held",
         "parameters": [
           {
@@ -485,7 +485,7 @@
     },
     "/api/v1/intercept/held/{id}/forward": {
       "post": {
-        "summary": "Forwards a held request, unchanged or with edited bytes.",
+        "summary": "Forwards a held request or response, unchanged or with edited bytes.",
         "operationId": "forward_held",
         "parameters": [
           {
@@ -510,6 +510,9 @@
         "responses": {
           "200": {
             "description": "Forwarded"
+          },
+          "400": {
+            "description": "intercept_response on a held response"
           },
           "404": {
             "description": "Not held"
@@ -577,7 +580,7 @@
         },
         "responses": {
           "200": {
-            "description": "Rules replaced"
+            "description": "Rules replaced and persisted"
           },
           "400": {
             "description": "Unknown rule spelling"
@@ -1067,14 +1070,21 @@
               "string",
               "null"
             ],
-            "description": "A replacement request body, base64 (standard)."
+            "description": "A replacement body, base64 (standard)."
           },
           "head": {
             "type": [
               "string",
               "null"
             ],
-            "description": "A replacement request head, base64 (standard)."
+            "description": "A replacement head (request or response), base64 (standard)."
+          },
+          "intercept_response": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "For a held request: also hold its response, once. `true` on a held\nresponse is `400 not_a_request`. Absent means `false`."
           }
         }
       },
@@ -1179,7 +1189,7 @@
       },
       "RulesDto": {
         "type": "object",
-        "description": "The intercept rules, over the wire.",
+        "description": "The intercept rules, over the wire (and, as JSON, in the\n`intercept_rules` setting).\n\nThe response fields are optional on the way in and take their defaults\nwhen absent, so a 0.1.x client that sends only the request fields keeps\nworking.",
         "required": [
           "skip_extensions",
           "skip_out_of_scope",
@@ -1187,13 +1197,21 @@
           "on_timeout"
         ],
         "properties": {
+          "hold_responses": {
+            "type": "boolean",
+            "description": "Hold every response that is not skipped, not only those asked for\nwith `intercept_response`. Defaults to `false`."
+          },
           "on_timeout": {
             "type": "string",
-            "description": "`forward` or `respond-504` on a hold timeout."
+            "description": "`forward` or `respond-504` on a request hold timeout."
           },
           "overflow": {
             "type": "string",
             "description": "`forward-newest` or `forward-oldest` on a full queue."
+          },
+          "response_on_timeout": {
+            "type": "string",
+            "description": "`forward` or `drop` on a response hold timeout. Defaults to\n`forward`."
           },
           "skip_extensions": {
             "type": "array",
@@ -1202,9 +1220,16 @@
             },
             "description": "Path extensions never held (without the dot)."
           },
+          "skip_mime_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Response media type prefixes never held by rule, matched without\ncase (`image/` skips `image/png`). Defaults to images, fonts, audio,\nvideo, CSS and JavaScript."
+          },
           "skip_out_of_scope": {
             "type": "boolean",
-            "description": "Skip out-of-scope requests."
+            "description": "Skip out-of-scope requests and their responses."
           }
         }
       },
