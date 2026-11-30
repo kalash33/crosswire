@@ -9,6 +9,8 @@
   import { keymap } from '../lib/keymap';
   import Badge from '../lib/ui/Badge.svelte';
   import Button from '../lib/ui/Button.svelte';
+  import Chip from '../lib/ui/Chip.svelte';
+  import Kbd from '../lib/ui/Kbd.svelte';
   import Toolbar from '../lib/ui/Toolbar.svelte';
   import { toasts } from '../lib/ui/toasts.svelte';
   import { chordLabel } from '../lib/keymap-hints.svelte';
@@ -31,14 +33,14 @@
     if (!focus || !original) return;
     try {
       await navigator.clipboard.writeText(bytesToLatin1(bytes));
-      toasts.push({ kind: 'success', text: `Copied raw request (${bytes.length} bytes).` });
+      toasts.push({ kind: 'success', text: `Copied raw ${focus.kind} (${bytes.length} bytes).` });
     } catch {
       toasts.push({ kind: 'error', text: 'Copy failed: the clipboard is unavailable.' });
     }
   }
   async function forwardAll() {
     await intercept.forwardAll();
-    report('Forwarded all held requests');
+    report('Forwarded all held messages');
   }
 
   onMount(() => {
@@ -51,6 +53,11 @@
       keymap.register('drop', () => void drop()),
       keymap.register('send-to-repeater', () => toRepeater()),
       keymap.register('copy-raw', () => void copyRaw()),
+      keymap.register('intercept-response', () => {
+        // Responses have no response to hold: decline so the key is not eaten.
+        if (!focus || isResponse) return false;
+        holdResponse = !holdResponse;
+      }),
     ];
     return () => offs.forEach((off) => off());
   });
@@ -58,6 +65,14 @@
   // The oldest held request is the focus default; the user may pick another.
   let pickedId = $state<string | null>(null);
   const focus = $derived(intercept.held.find((h) => h.id === pickedId) ?? intercept.held[0] ?? null);
+
+  const isResponse = $derived(focus?.kind === 'response');
+  // "Intercept response" is per held request and resets when focus moves on.
+  let holdResponse = $state(false);
+  $effect(() => {
+    void focus?.id;
+    holdResponse = false;
+  });
 
   // The editor shows head||body as ONE raw buffer. `original` is what the
   // server holds; `bytes` is what the user is editing.
@@ -94,33 +109,44 @@
   }
   const originalBytes = $derived(original ? concatBytes(original.head, original.body) : null);
   const dirty = $derived(originalBytes !== null && !same(bytes, originalBytes));
+  // A response head is shown as received; a still-chunked head is re-sent as
+  // one chunk when the edit is forwarded.
+  const chunked = $derived(
+    isResponse && original !== null && /^transfer-encoding:[^\r\n]*chunked/im.test(bytesToLatin1(original.head)),
+  );
+  const encoded = $derived(
+    focus?.content_encoding && focus.content_encoding.toLowerCase() !== 'identity' ? focus.content_encoding : null,
+  );
 
   async function forward() {
     if (!focus) return;
+    const opts = { interceptResponse: !isResponse && holdResponse };
     // Non-editable: always the ORIGINAL bytes (no body), never a truncation.
     if (!focus.editable || !dirty) {
-      await intercept.forward(focus.id);
+      await intercept.forward(focus.id, undefined, opts);
       return report('Forwarded');
     }
     const { head, body } = splitRequest(bytes);
     // An edited body REQUIRES the edited head; always send the head. Send the
     // body when there is one, or when the original had one (an emptied body).
     const hadBody = original?.body != null;
-    await intercept.forward(focus.id, {
-      head,
-      body: body.length > 0 || hadBody ? body : null,
-    });
+    await intercept.forward(
+      focus.id,
+      { head, body: body.length > 0 || hadBody ? body : null },
+      opts,
+    );
     report('Forwarded with your edits');
   }
 
   function toRepeater() {
-    if (!focus || !original) return;
+    // A held response is not a request: there is nothing to replay.
+    if (!focus || !original || isResponse) return;
     const raw = concatBytes(original.head, original.body);
-    // `host` may carry a port; the rest is passed through as plain text.
-    const m = /^(.*?)(?::(\d{1,5}))?$/.exec(focus.host);
-    const port = m?.[2] ? Number(m[2]) : 80;
+    // `host` may carry a port; the port and TLS flag come from the hold itself
+    // (the upstream connection), not from guessing at the host text.
+    const m = /^(.*?)(?::\d{1,5})?$/.exec(focus.host);
     repeater.newTab({
-      conn: { host: m?.[1] ?? focus.host, port, tls: port === 443 },
+      conn: { host: m?.[1] ?? focus.host, port: focus.port, tls: focus.tls },
       raw,
     });
     router.navigate('/repeater');
@@ -169,7 +195,7 @@
 
       {#if focus}
         <section class="card detail" data-testid="intercept-detail">
-          <Toolbar label="Held request actions">
+          <Toolbar label="Held message actions">
             <Button
               variant="primary"
               icon="forward"
@@ -182,13 +208,15 @@
             <Button variant="danger" icon="drop" kbd={chordLabel('drop')} data-testid="drop" onclick={() => void drop()}
               >Drop</Button
             >
-            <Button
-              icon="repeater"
-              kbd={chordLabel('send-to-repeater')}
-              data-testid="to-repeater"
-              disabled={!original}
-              onclick={toRepeater}>Send to Repeater</Button
-            >
+            {#if !isResponse}
+              <Button
+                icon="repeater"
+                kbd={chordLabel('send-to-repeater')}
+                data-testid="to-repeater"
+                disabled={!original}
+                onclick={toRepeater}>Send to Repeater</Button
+              >
+            {/if}
             <Button
               icon="copy"
               kbd={chordLabel('copy-raw')}
@@ -196,12 +224,27 @@
               disabled={!original}
               onclick={() => void copyRaw()}>Copy raw</Button
             >
+            {#if !isResponse}
+              <label class="hold-resp">
+                <input type="checkbox" data-testid="intercept-response" bind:checked={holdResponse} />
+                Intercept response
+                {#if chordLabel('intercept-response')}<Kbd keys={chordLabel('intercept-response') ?? ''} />{/if}
+              </label>
+            {/if}
+          </Toolbar>
+          <div class="chips" data-testid="held-chips">
             {#if !focus.editable}
               <span class="not-editable" data-testid="not-editable-badge"
                 >not editable (body over the hold limit; forwards original)</span
               >
             {/if}
-          </Toolbar>
+            {#if encoded}
+              <Chip tone="info">Content-Encoding: {encoded}, edits apply to encoded bytes</Chip>
+            {/if}
+            {#if chunked}
+              <Chip tone="info">Chunked: sent as one chunk if edited</Chip>
+            {/if}
+          </div>
           {#if loadError}
             <p class="alert" role="alert" data-testid="held-load-error">{loadError}</p>
           {:else if original}
@@ -329,6 +372,22 @@
     background: var(--warn-bg);
     border-radius: var(--r-1);
     padding: 2px var(--s-2);
+  }
+  .hold-resp {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s-2);
+    font-size: var(--fs-md);
+    cursor: pointer;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s-2);
+    margin: var(--s-2) 0;
+  }
+  .chips:empty {
+    display: none;
   }
   .alert {
     margin: 0;

@@ -60,6 +60,7 @@ export const ACTIONS = [
   'show-shortcuts',
   'focus-search',
   'find',
+  'intercept-response',
 ] as const;
 
 export type Action = (typeof ACTIONS)[number];
@@ -84,6 +85,7 @@ export const ACTION_SCOPES: Readonly<Record<Action, Scope>> = {
   'tab-prev': 'repeater',
   forward: 'intercept',
   drop: 'intercept',
+  'intercept-response': 'intercept',
   find: 'viewer',
 };
 
@@ -92,7 +94,7 @@ export const ACTION_SCOPES: Readonly<Record<Action, Scope>> = {
  * on one of their defaults was legal when it was saved, so load keeps both and
  * innermost-scope-wins resolves the key (see `shadows`).
  */
-const POST_U2_ACTIONS: ReadonlySet<Action> = new Set<Action>(['focus-search', 'find']);
+const POST_U2_ACTIONS: ReadonlySet<Action> = new Set<Action>(['focus-search', 'find', 'intercept-response']);
 
 // Burp Suite defaults where Burp binds the action:
 //   send-to-repeater Ctrl+R, forward Ctrl+F, drop Ctrl+D, send Ctrl+Space
@@ -121,6 +123,9 @@ export const DEFAULT_BINDINGS: Readonly<Record<Action, string>> = {
   'focus-search': '/',
   // The viewer's find shares Ctrl+F with Forward: the scopes never overlap.
   find: 'ctrl+f',
+  // Toggles "Intercept response" on the focused held request. Ctrl+R is the
+  // global send-to-repeater, so this one takes Alt.
+  'intercept-response': 'alt+r',
 };
 
 /** Human labels for the cheat sheet and Settings (one per action). */
@@ -138,6 +143,7 @@ export const ACTION_LABELS: Readonly<Record<Action, string>> = {
   'show-shortcuts': 'Show keyboard shortcuts',
   'focus-search': 'Focus the History search',
   find: 'Find in the message',
+  'intercept-response': 'Also hold the response to the held request (Intercept)',
 };
 
 /** One row of the shortcut table; `chord` is null when the action is unbound. */

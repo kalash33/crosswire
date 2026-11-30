@@ -32,6 +32,9 @@ const RULES = {
   skip_out_of_scope: false,
   overflow: 'forward-newest',
   on_timeout: 'forward',
+  skip_mime_types: ['image/', 'font/'],
+  hold_responses: false,
+  response_on_timeout: 'forward',
 };
 
 const EX_ID = '01HZZZZZZZZZZZZZZZZZZZZSHOP';
@@ -76,7 +79,7 @@ function outcome() {
 }
 
 const HELD = {
-  id: HELD_ID, host: 'held.example', method: 'POST', path: '/h', size: 60, editable: true,
+  id: HELD_ID, host: 'held.example', kind: 'request', method: 'POST', path: '/h', size: 60, editable: true, tls: false, port: 80,
 };
 
 interface Harness {

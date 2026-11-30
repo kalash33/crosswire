@@ -26,7 +26,7 @@
       testid="held-empty"
       icon="intercept"
       title="Nothing held"
-      body="Requests appear here while intercept is on and a request matches your rules."
+      body="Requests and responses appear here while intercept is on and they match your rules."
     />
   {:else}
     <EmptyState
@@ -41,7 +41,7 @@
     </EmptyState>
   {/if}
 {/if}
-<ul class="held" data-testid="held-list" aria-label="Held requests" class:none={held.length === 0}>
+<ul class="held" data-testid="held-list" aria-label="Held requests and responses" class:none={held.length === 0}>
   {#each held as h (h.id)}
     <li>
       <button
@@ -50,10 +50,13 @@
         class:sel={h.id === selectedId}
         data-testid="held-row"
         data-editable={h.editable}
+        data-kind={h.kind}
         aria-current={h.id === selectedId ? 'true' : undefined}
         onclick={() => onselect(h.id)}
         onfocus={() => onselect(h.id)}
       >
+        <Badge kind="neutral" value={h.kind === 'response' ? 'RESP' : 'REQ'} />
+        {#if h.kind === 'response' && h.status !== undefined}<Badge kind="status" value={h.status} />{/if}
         <Badge kind="method" value={h.method} />
         <span class="host">{h.host}</span>
         <span class="path">{h.path}</span>

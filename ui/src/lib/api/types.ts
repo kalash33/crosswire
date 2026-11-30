@@ -89,11 +89,17 @@ export interface PatchBody {
 
 /** The intercept rules, over the wire. */
 export interface RulesDto {
-  /** `forward` or `respond-504`. */
+  /** Hold every response that is not skipped, not only those asked for with `intercept_response`. Defaults to `false`. */
+  hold_responses?: boolean;
+  /** `forward` or `respond-504` on a request hold timeout. */
   on_timeout: string;
-  /** `forward-newest` or `forward-oldest`. */
+  /** `forward-newest` or `forward-oldest` on a full queue. */
   overflow: string;
+  /** `forward` or `drop` on a response hold timeout. Defaults to `forward`. */
+  response_on_timeout?: string;
   skip_extensions: string[];
+  /** Response media type prefixes never held by rule. */
+  skip_mime_types?: string[];
   skip_out_of_scope: boolean;
 }
 
