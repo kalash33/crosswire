@@ -1610,3 +1610,78 @@ async fn client_eof_withdraws_held_response() {
         head_of(&upstream)
     );
 }
+
+/// Time a response spends held does not count against the exchange's
+/// `total` deadline either: a response hold longer than `total` still
+/// reaches the client.
+#[tokio::test]
+async fn response_hold_extends_total_deadline() {
+    let limits = ProxyLimits::builder()
+        .total(Duration::from_millis(400))
+        .build();
+    let upstream = resp("late");
+    let r = rig(
+        limits,
+        holding_responses(),
+        empty_scope(),
+        vec![upstream.clone()],
+        true,
+    )
+    .await;
+    let mut c = r.open(&get(r.upstream.port(), "/held")).await;
+    r.pass_request(false).await;
+    let held = r.wait_kind(HeldKind::Response).await;
+    // Held for twice the total budget.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    r.intercept.forward(held.id, None, false).unwrap();
+    assert_eq!(
+        read_until_close(&mut c).await,
+        upstream,
+        "the held response completes after the hold"
+    );
+}
+
+/// An edited body that disagrees with the edited head's framing (a
+/// `Content-Length` it does not match, or a body on a bodiless status)
+/// goes out as given, but the client connection then closes: the proxy
+/// never frames the next response on a stream the edit desynchronised.
+#[tokio::test]
+async fn modified_response_body_not_matching_its_length_closes_client() {
+    for (head, body) in [
+        // Longer than its unchanged Content-Length.
+        (
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"[..],
+            &b"hello"[..],
+        ),
+        // A body on a status that has none.
+        (
+            &b"HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\n"[..],
+            &b"hi"[..],
+        ),
+    ] {
+        let r = rig(
+            ProxyLimits::default(),
+            holding_responses(),
+            empty_scope(),
+            vec![ka("hi"), ka("second")],
+            true,
+        )
+        .await;
+        let mut c = r.open(&get(r.upstream.port(), "/1")).await;
+        r.pass_request(false).await;
+        let held = r.wait_kind(HeldKind::Response).await;
+        r.intercept
+            .forward(
+                held.id,
+                Some(EditedBytes {
+                    head: Bytes::copy_from_slice(head),
+                    body: Some(Bytes::copy_from_slice(body)),
+                }),
+                false,
+            )
+            .unwrap();
+        let mut want = head.to_vec();
+        want.extend_from_slice(body);
+        assert_eq!(read_until_close(&mut c).await, want);
+    }
+}

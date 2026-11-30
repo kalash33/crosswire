@@ -970,9 +970,14 @@ impl Relay {
                 } else {
                     new_body
                 };
-                let close = edited
-                    .as_ref()
-                    .is_none_or(|h| framing_fields(h) != framing_fields(resp_head));
+                // The bytes go out as given, so the client is closed after
+                // them when the edit changed the framing headers or its body
+                // does not fit the edited head's own framing: either way
+                // the client's next response would start mid-stream.
+                let close = edited.as_ref().is_none_or(|h| {
+                    framing_fields(h) != framing_fields(resp_head)
+                        || !frames_exactly(h, body_out.len())
+                });
                 let mut diffs = Vec::new();
                 if new_head != resp_head.bytes() {
                     diffs.push(edit_diff(resp_head.bytes().clone(), new_head.clone()));
@@ -1450,6 +1455,19 @@ fn one_chunk(data: &[u8], trailers: &[u8]) -> Bytes {
     out.extend_from_slice(trailers);
     out.extend_from_slice(b"\r\n");
     out.freeze()
+}
+
+/// Whether `head` delimits a body of exactly `len` bytes on a kept-alive
+/// connection: no body and `len` 0, or a `Content-Length` of `len`. A
+/// chunked head always does (the body is sent as one chunk for it); an
+/// until-close, upgrade or still-ambiguous head never does.
+fn frames_exactly(head: &RawMessage, len: usize) -> bool {
+    match head.head().framing() {
+        BodyFraming::None => len == 0,
+        BodyFraming::ContentLength(n) => u64::try_from(len).is_ok_and(|l| l == *n),
+        BodyFraming::Chunked => true,
+        _ => false,
+    }
 }
 
 /// The framing header lines of a head, in order: each `Content-Length`,

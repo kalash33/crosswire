@@ -425,7 +425,10 @@ that sends only the request fields keeps working and gets the defaults above.
 A held response's head is shown as received; its body is de-chunked. When you
 edit and forward it, the new body is framed to match your edited head: a head
 that still says `Transfer-Encoding: chunked` gets the body as one chunk (the
-original trailers are kept), otherwise the bytes are sent as given. If the
+original trailers are kept), otherwise the bytes are sent as given. The proxy
+does not fix `Content-Length` for you: if the edit changes `Content-Length`,
+`Transfer-Encoding` or `Connection`, or the body does not match the edited
+head's length, the client connection is closed after the response. If the
 response has a `Content-Encoding` (such as `gzip`), the body you see and edit is
 the encoded bytes. Forwarding a response without edits sends the original bytes.
 `intercept_response: true` on a held response is `400 not_a_request`. Dropping a

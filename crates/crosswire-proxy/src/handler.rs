@@ -42,8 +42,9 @@ pub enum Decision {
     /// chunk plus the original trailers when it is still chunked, else as
     /// given); the upstream bytes stay canonical and the relay records the
     /// edit as response diffs against them. A response edit that changes
-    /// `Content-Length`, `Transfer-Encoding` or `Connection` closes the
-    /// client connection after it.
+    /// `Content-Length`, `Transfer-Encoding` or `Connection`, or whose body
+    /// does not match the edited head's length, closes the client
+    /// connection after it.
     Modify {
         /// The head to send.
         head: Bytes,
