@@ -496,6 +496,9 @@ impl Handler for Intercept {
                 queue.push(held);
             }
             self.bump();
+            // The relay stops waiting (drops this future) when the client
+            // leaves: the entry is withdrawn then, so it cannot be forwarded.
+            let _withdraw = Withdraw { svc: self, id };
             match tokio::time::timeout(self.hold_timeout, rx).await {
                 // Forward/drop/modify arrived; the entry was already removed
                 // by the API call that sent it.
@@ -514,6 +517,21 @@ impl Handler for Intercept {
                 }
             }
         })
+    }
+}
+
+/// Takes a held entry out of the queue when its waiting future ends without
+/// a decision having removed it (the future was dropped).
+struct Withdraw<'a> {
+    svc: &'a Intercept,
+    id: Ulid,
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        if self.svc.take(self.id).is_some() {
+            self.svc.bump();
+        }
     }
 }
 

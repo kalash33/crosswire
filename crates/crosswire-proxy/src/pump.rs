@@ -9,7 +9,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use crosswire_h1::{ParseError, Parser, Progress, RawMessage};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::capture::CaptureBuf;
+use crate::capture::{CaptureBuf, Reservation};
 use crate::Decision;
 
 /// Size of one read: the most bytes read ahead of the parser.
@@ -321,6 +321,182 @@ impl Pump {
             }
         }
     }
+
+    /// Reads the body of the message whose head `parser` just returned into
+    /// memory instead of forwarding it: the wire bytes (also pushed to
+    /// `capture`), the decoded bytes when `keep_decoded`, and where the
+    /// trailer fields sit in the wire bytes.
+    ///
+    /// At most `cap` wire bytes are consumed: when the body needs more, it
+    /// stops with [`Collected::over_cap`] set and the parser where it was, so
+    /// [`resume_body`](Pump::resume_body) can relay the rest. Bytes after a
+    /// complete body stay pending. Buffers grow with the data, never past
+    /// `cap`.
+    pub(crate) async fn collect<R>(
+        &mut self,
+        from: &mut R,
+        parser: &mut Parser,
+        capture: &mut CaptureBuf,
+        cap: usize,
+        keep_decoded: bool,
+    ) -> Result<Collected, PumpFail>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        let mut out = Collected {
+            wire: Vec::new(),
+            decoded: Vec::new(),
+            trailers: 0..0,
+            end: None,
+        };
+        loop {
+            let mut off = 0;
+            let mut failed = None;
+            loop {
+                let room = cap - out.wire.len();
+                let end = self.pending.len().min(off + room);
+                let truncated = end < self.pending.len();
+                let input = &self.pending[off..end];
+                let step = match parser.feed(input) {
+                    Ok(step) => step,
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                };
+                let base = out.wire.len();
+                let consumed = &input[..step.consumed];
+                grow_within(&mut out.wire, consumed.len(), cap);
+                out.wire.extend_from_slice(consumed);
+                capture.push(consumed);
+                off += step.consumed;
+                match step.event {
+                    Progress::BodyData { data, .. } if keep_decoded => {
+                        let data = &input[data.range()];
+                        grow_within(&mut out.decoded, data.len(), cap);
+                        out.decoded.extend_from_slice(data);
+                    }
+                    Progress::Trailers(fields) => {
+                        // The field lines, without the final empty line.
+                        let start = fields.first().map_or(0, |f| f.line().start() as usize);
+                        let tail = if consumed.ends_with(b"\r\n") {
+                            2
+                        } else {
+                            usize::from(consumed.ends_with(b"\n"))
+                        };
+                        out.trailers = base + start..base + consumed.len() - tail;
+                    }
+                    Progress::Done => {
+                        out.end = Some(PumpEnd::Done);
+                        break;
+                    }
+                    Progress::NeedMore => {
+                        // More is needed, but only past the cap.
+                        if truncated {
+                            out.end = None;
+                            self.pending.advance(off);
+                            return Ok(out);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            self.pending.advance(off);
+            if let Some(e) = failed {
+                return Err(PumpFail::Parse(e));
+            }
+            if out.end.is_some() {
+                return Ok(out);
+            }
+            if self.fill(from).await? == 0 {
+                return match parser.feed_eof() {
+                    Ok(_) => {
+                        out.end = Some(PumpEnd::Eof);
+                        Ok(out)
+                    }
+                    Err(e) => Err(PumpFail::Eof(e)),
+                };
+            }
+        }
+    }
+
+    /// Relays the rest of a body after [`collect`](Pump::collect) stopped at
+    /// its cap: writes `ahead` (the wire bytes the parser already consumed,
+    /// already in `capture`) to `to`, frees them and their `reservation`,
+    /// then continues as [`body`](Pump::body) from where the parser stopped.
+    pub(crate) async fn resume_body<R, W>(
+        &mut self,
+        from: &mut R,
+        parser: &mut Parser,
+        to: &mut W,
+        capture: &mut CaptureBuf,
+        (ahead, reservation): (Vec<u8>, Option<Reservation>),
+    ) -> Result<PumpEnd, PumpFail>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+        W: AsyncWrite + Unpin + ?Sized,
+    {
+        if !ahead.is_empty() {
+            write_limited(to, &ahead, self.limit()).await?;
+        }
+        drop(ahead);
+        drop(reservation);
+        self.body(from, parser, to, capture, |_| Decision::Forward)
+            .await
+    }
+
+    /// Resolves when `from` closes or fails, reading what it sends meanwhile
+    /// into the pending bytes, which stay for the parser. Once `max` bytes
+    /// are pending it stops reading and never resolves, so a peer that keeps
+    /// sending is held back by TCP rather than by memory. No time limit
+    /// applies. Cancel-safe: drop it to stop watching.
+    pub(crate) async fn watch_close<R>(&mut self, from: &mut R, max: usize)
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        loop {
+            let room = max.saturating_sub(self.pending.len()).min(READ_BUF);
+            if room == 0 {
+                return std::future::pending().await;
+            }
+            match from.read(&mut self.scratch()[..room]).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    self.first_byte.get_or_insert_with(Instant::now);
+                    self.pending.extend_from_slice(&self.scratch[..n]);
+                }
+            }
+        }
+    }
+}
+
+/// A body read into memory by [`Pump::collect`].
+pub(crate) struct Collected {
+    /// The body as framed on the wire.
+    pub(crate) wire: Vec<u8>,
+    /// The payload (de-chunked), when asked for.
+    pub(crate) decoded: Vec<u8>,
+    /// The trailer field lines within `wire` (empty when none).
+    pub(crate) trailers: std::ops::Range<usize>,
+    /// How the body ended; `None` when it did not fit under the cap.
+    pub(crate) end: Option<PumpEnd>,
+}
+
+/// Makes room in `v` for `more` bytes, doubling (from 4 KiB) but never past
+/// `cap`, so the buffer stays within what was reserved for it.
+fn grow_within(v: &mut Vec<u8>, more: usize, cap: usize) {
+    let need = v.len() + more;
+    if v.capacity() >= need {
+        return;
+    }
+    let target = v
+        .capacity()
+        .saturating_mul(2)
+        .max(4 * 1024)
+        .max(need)
+        .min(cap.max(need));
+    v.reserve_exact(target - v.len());
 }
 
 /// Writes and flushes `bytes`, failing with [`PumpFail::Timeout`] when

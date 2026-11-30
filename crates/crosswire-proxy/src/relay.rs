@@ -25,12 +25,11 @@ use crosswire_model::{
     TunnelReason,
 };
 use crosswire_scope::{Input, PairVerdict, Scheme};
-use std::pin::Pin;
 use std::sync::PoisonError;
-use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use crate::capture::{CaptureBuf, CaptureResult, Reservation};
+use crate::buffer::{self, BufferOutcome, BufferedBody, Framing, Purpose, Side, Want};
+use crate::capture::{CaptureBuf, CaptureResult};
 use crate::generated::{
     fill, generated, BAD_GATEWAY_CONNECT, BAD_GATEWAY_TLS, BAD_REQUEST_PARSE, GATEWAY_TIMEOUT,
     REFUSED_DESTINATION,
@@ -44,6 +43,9 @@ use crate::{front, mitm, tunnel, Decision, ProxyError};
 
 /// Most interim (1xx) responses forwarded before the final one.
 const MAX_INTERIM: usize = 16;
+/// Most bytes read from the client while a hold is pending, watching for it
+/// to leave (pipelined requests or the rest of an unbuffered body).
+const HOLD_WATCH: usize = 64 * 1024;
 /// How long closing a side may take.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
@@ -325,7 +327,7 @@ impl Relay {
             }
         };
         let started = self.req_pump.first_byte().unwrap_or_else(Instant::now);
-        let deadline = started + limits.total;
+        let mut deadline = started + limits.total;
         let StartLine::Request { method, target, .. } = *head.head().start() else {
             return Err(ProxyError::Protocol("not a request".into()));
         };
@@ -364,84 +366,115 @@ impl Relay {
         // Ties this request to its response for the response hooks.
         let tag = ExchangeTag::next();
 
-        // Buffer the body when it fits under the hold limit so it can be
-        // edited while intercepting, unless the client is waiting for a
-        // 100-continue (buffering before forwarding the head would deadlock
-        // such a client). A larger or streamed body is forwarded unedited.
-        // A held body is kept in two copies, each bounded by `intercept_hold`
-        // and charged to the budget: the capture (recorded) and `collect`
-        // (written upstream on forward, its bytes reserved via `hold_res`).
+        // A held body is buffered (`crate::buffer`) when it fits under the
+        // hold limit, so it can be edited while held; a larger, chunked or
+        // 100-continue body (buffering that would deadlock the client) is
+        // forwarded unedited. A held body is kept in two copies, each bounded
+        // by `intercept_hold` and charged to the budget: the capture
+        // (recorded) and the buffered copy (written upstream on forward, its
+        // bytes reserved for as long as `held_body` lives).
         let hold_limit = limits.intercept_hold.min(limits.capture_cap);
-        let expects_continue = request_expects_continue(&head);
         let mut req_cap = CaptureBuf::new(limits.capture_cap, &shared.budget);
-        let mut prebuffered: Option<Bytes> = None;
-        let mut hold_res: Option<Reservation> = None;
+        let mut held_body: Option<BufferedBody> = None;
         let mut body_done = false;
-        let mut editable = hold
-            && match cl {
-                Some(0) => true,
-                Some(n) => !expects_continue && n <= hold_limit,
-                None => false,
+        let mut editable = false;
+        if hold {
+            self.req_pump.set_limits(Some(limits.idle), Some(deadline));
+            let want = Want {
+                side: Side::Request,
+                purpose: Purpose::Hold,
+                limit: hold_limit,
+                budget: &shared.budget,
             };
-        if editable && !bodiless {
-            let n = cl.expect("an editable non-bodiless request has a content length");
-            hold_res = shared.budget.try_reserve(n);
-            if hold_res.is_some() {
-                self.req_pump.set_limits(Some(limits.idle), Some(deadline));
-                let mut collect = Collect::default();
-                match self
-                    .req_pump
-                    .body(
-                        client,
-                        &mut self.req_parser,
-                        &mut collect,
-                        &mut req_cap,
-                        |_| Decision::Forward,
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        prebuffered = Some(Bytes::from(collect.bytes));
+            // A request is buffered only under a Content-Length within the
+            // limit, which never spills, so nothing is written to the sink.
+            let outcome = buffer::buffer_body(
+                &mut self.req_pump,
+                client,
+                &mut self.req_parser,
+                &mut req_cap,
+                &head,
+                &want,
+                (&mut tokio::io::sink(), None),
+            )
+            .await;
+            match outcome {
+                Ok(BufferOutcome::Complete(body)) => {
+                    editable = true;
+                    if body.framing != Framing::None {
                         body_done = true;
-                    }
-                    Err(PumpFail::Parse(e)) => {
-                        req_cap.cut();
-                        self.parse_marker(&e);
-                        let body = fill(BAD_REQUEST_PARSE, &[("code", &e.to_string())]);
-                        let req = Req {
-                            rewritten: head.bytes().clone(),
-                            head,
-                            diffs: Vec::new(),
-                            started,
-                            scope_state,
-                        };
-                        let draft = self.draft(req, req_cap, self.client_info(), Timing::default());
-                        return Ok(self.respond(client, draft, 400, "Bad Request", &body).await);
-                    }
-                    Err(fail) => {
-                        tracing::debug!(peer = %self.peer, error = ?fail, "client left mid-request-body while holding");
-                        return Ok(Next::Close { linger: false });
+                        held_body = Some(body);
                     }
                 }
-            } else {
-                // The budget refused the hold copy: forward it as a stream.
-                editable = false;
+                Ok(BufferOutcome::NotBuffered(_)) => {}
+                Ok(BufferOutcome::Spilled { .. }) => {
+                    debug_assert!(false, "a request body never spills");
+                    return Ok(Next::Close { linger: false });
+                }
+                Err(PumpFail::Parse(e)) => {
+                    req_cap.cut();
+                    self.parse_marker(&e);
+                    let body = fill(BAD_REQUEST_PARSE, &[("code", &e.to_string())]);
+                    let req = Req {
+                        rewritten: head.bytes().clone(),
+                        head,
+                        diffs: Vec::new(),
+                        started,
+                        scope_state,
+                    };
+                    let draft = self.draft(req, req_cap, self.client_info(), Timing::default());
+                    return Ok(self.respond(client, draft, 400, "Bad Request", &body).await);
+                }
+                Err(fail) => {
+                    tracing::debug!(peer = %self.peer, error = ?fail, "client left mid-request-body while holding");
+                    return Ok(Next::Close { linger: false });
+                }
             }
         }
+        let mut prebuffered: Option<Bytes> = held_body.as_ref().map(|b| b.wire.clone());
 
-        // Ask the handler (intercept) what to do with the request.
-        let decision = handler
-            .on_request(HeldRequest {
-                head: &head,
-                body: prebuffered.as_ref(),
-                conn: &conn_info,
+        // Ask the handler (intercept) what to do with the request. While a
+        // hold is pending the client is watched: one that leaves withdraws
+        // the hold, and the time held does not count against `total`.
+        let request = HeldRequest {
+            head: &head,
+            body: prebuffered.as_ref(),
+            conn: &conn_info,
+            scope_state,
+            editable,
+            tag,
+            tls: self.dest.tls,
+            port: self.dest.port,
+        };
+        let decision = if hold {
+            let held_at = Instant::now();
+            let decision = tokio::select! {
+                biased;
+                d = handler.on_request(request) => Some(d),
+                () = self.req_pump.watch_close(client, HOLD_WATCH) => None,
+            };
+            deadline += held_at.elapsed();
+            decision
+        } else {
+            Some(handler.on_request(request).await)
+        };
+        let Some(decision) = decision else {
+            tracing::debug!(peer = %self.peer, "client left while its request was held");
+            if !body_done && !bodiless {
+                req_cap.cut();
+            }
+            let req = Req {
+                rewritten: head.bytes().clone(),
+                head,
+                diffs: Vec::new(),
+                started,
                 scope_state,
-                editable,
-                tag,
-                tls: self.dest.tls,
-                port: self.dest.port,
-            })
-            .await;
+            };
+            let mut draft = self.draft(req, req_cap, self.client_info(), Timing::default());
+            draft.state = ExchangeState::Error;
+            self.submit(draft);
+            return Ok(Next::Close { linger: false });
+        };
 
         let (rewritten, diffs) = match decision {
             Decision::Drop => return Ok(Next::Close { linger: false }),
@@ -479,7 +512,8 @@ impl Relay {
                 if let Some(b) = &new_body {
                     req_cap.push(b);
                 }
-                let _ = hold_res.take();
+                // The held copy is replaced: release its budget now.
+                drop(held_body.take());
                 prebuffered = new_body;
                 body_done = true;
                 (new_head, diffs)
@@ -604,18 +638,32 @@ impl Relay {
         // any of it is forwarded; nothing is buffered yet, so the hold is on
         // the head alone.
         if handler.holds_response(tag, &resp_head, &req.head, scope_state) {
-            let decision = handler
-                .on_response(HeldResponse {
+            let held_at = Instant::now();
+            let decision = tokio::select! {
+                biased;
+                d = handler.on_response(HeldResponse {
                     head: &resp_head,
                     req_head: &req.head,
                     body: None,
                     tag,
                     scope_state,
                     editable: false,
-                })
-                .await;
-            if decision == Decision::Drop {
-                return Ok(Next::Close { linger: false });
+                }) => Some(d),
+                () = self.req_pump.watch_close(client, HOLD_WATCH) => None,
+            };
+            deadline += held_at.elapsed();
+            match decision {
+                None => {
+                    tracing::debug!(peer = %self.peer, "client left while its response was held");
+                    let mut draft = self.draft(req, req_cap, info, timing);
+                    draft.resp_head = Some(resp_head);
+                    draft.interim = interim;
+                    draft.state = ExchangeState::Error;
+                    self.submit(draft);
+                    return Ok(Next::Close { linger: false });
+                }
+                Some(Decision::Drop) => return Ok(Next::Close { linger: false }),
+                Some(_) => {}
             }
         }
         let status = resp_head.head().status_code(resp_head.bytes());
@@ -1463,19 +1511,6 @@ fn resolved(f: &BodyFraming) -> &BodyFraming {
     }
 }
 
-/// Whether the request asks the upstream for a `100 Continue` before the
-/// body: buffering such a body before forwarding the head would deadlock.
-fn request_expects_continue(head: &RawMessage) -> bool {
-    let buf = head.bytes();
-    head.head()
-        .header(buf, "Expect")
-        .and_then(|s| buf.get(s.range()))
-        .is_some_and(|v| {
-            v.split(|&b| b == b',')
-                .any(|t| trim(t).eq_ignore_ascii_case(b"100-continue"))
-        })
-}
-
 /// Splits an authority into host and port, honouring a bracketed IPv6
 /// literal; `default` when no port is present or it does not parse.
 fn split_host_port(authority: &str, default: u16) -> (&str, u16) {
@@ -1506,30 +1541,6 @@ fn target_path(target: &str) -> &str {
         return after.find('/').map_or("/", |i| &after[i..]);
     }
     "/"
-}
-
-/// An in-memory [`AsyncWrite`] that appends everything written, used to
-/// buffer a held request body before it is forwarded.
-#[derive(Default)]
-struct Collect {
-    bytes: Vec<u8>,
-}
-
-impl AsyncWrite for Collect {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        self.bytes.extend_from_slice(buf);
-        Poll::Ready(Ok(buf.len()))
-    }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
 }
 
 /// How many complete request heads `bytes` holds (requests read ahead of

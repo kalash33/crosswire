@@ -776,3 +776,74 @@ async fn response_hooks_carry_the_request_tag_and_drop_closes() {
     assert_eq!(req_tags.len(), 1);
     assert_eq!(resp_tags, vec![req_tags[0], req_tags[0]]);
 }
+
+/// Time spent held does not count against the exchange's `total` deadline:
+/// a hold longer than `total` still forwards and gets its response.
+#[tokio::test]
+async fn hold_extends_total_deadline() {
+    let limits = ProxyLimits::builder()
+        .total(Duration::from_millis(400))
+        .build();
+    let r = rig(
+        limits,
+        InterceptRules::default(),
+        empty_scope(),
+        vec![resp("late")],
+        true,
+    )
+    .await;
+    let mut c = r.open(&get(r.upstream.port(), "/held")).await;
+    r.wait_held(1).await;
+    // Held for twice the total budget.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let id = r.intercept.held()[0].id;
+    r.intercept.forward(id, None).unwrap();
+    let got = read_until_close(&mut c).await;
+    let got = String::from_utf8_lossy(&got);
+    assert!(
+        got.contains("200 OK") && got.ends_with("late"),
+        "the held exchange completes after the hold: {got}"
+    );
+}
+
+/// A client that goes away while its request is held withdraws the hold:
+/// the entry leaves the queue (a late forward is `NotHeld`), the held-set
+/// version moves, and the exchange is recorded as `error`.
+#[tokio::test]
+async fn client_eof_withdraws_held_request() {
+    let r = rig(
+        ProxyLimits::default(),
+        InterceptRules::default(),
+        empty_scope(),
+        vec![resp("never")],
+        true,
+    )
+    .await;
+    let mut version = r.intercept.subscribe();
+    let c = r.open(&get(r.upstream.port(), "/gone")).await;
+    r.wait_held(1).await;
+    let id = r.intercept.held()[0].id;
+    version.mark_unchanged();
+    drop(c);
+    r.wait_held(0).await;
+    assert!(
+        version.has_changed().unwrap(),
+        "the withdrawal bumps the held-set version"
+    );
+    assert!(matches!(
+        r.intercept.forward(id, None),
+        Err(InterceptError::NotHeld)
+    ));
+    let sink = Arc::clone(&r.h.sink);
+    wait_for("the withdrawn exchange to be recorded", move || {
+        !sink.exchanges.lock().unwrap().is_empty()
+    })
+    .await;
+    let exchanges = r.h.sink.exchanges.lock().unwrap();
+    assert_eq!(exchanges.len(), 1);
+    assert_eq!(exchanges[0].state(), ExchangeState::Error);
+    assert!(
+        r.upstream_bytes().is_empty(),
+        "a withdrawn request never reaches upstream"
+    );
+}
