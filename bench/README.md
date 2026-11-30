@@ -144,6 +144,7 @@ is built first so no run follows a cold release build.
 |---|---|---|---|---|
 | **0.2 baseline**: `8e8c99e` (proxy sources as at `bf69ed5`), 2026-11-24 | 1064 / 1070 / 1618 | **1070** | 31,043 req/s | a first run straight after the cold release build gave 2072 (proxy at half its later rate) and is excluded |
 | after 0.2 T1 (response hold hook, exchange tag, response diffs) | 1053 / 1111 / 1177 | **1111** (+41) | 36,596 req/s | within ±0.05 ms; every run < 2 ms |
+| **after M-a** (`cffa629`: T1–T5, response intercept), 2026-12-01 | 1463 / 1026 / 1029 | **1029** (−41) | 23,506 / 30,621 req/s | within ±0.05 ms; every run < 2 ms. The first latency run (straight after Spotlight indexing settled) is the high one, as in the baseline row; two throughput runs back to back, both well over 5,000 |
 
 Why the p99 is not the bound here: this is an *in-process, closed-loop*
 measurement — the load generator, the proxy and the TLS upstream all share one
