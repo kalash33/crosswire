@@ -322,7 +322,7 @@ impl Out {
     }
 }
 
-fn reparse(cfg: &ParserConfig, head: &[u8]) -> Option<RawMessage> {
+pub(crate) fn reparse(cfg: &ParserConfig, head: &[u8]) -> Option<RawMessage> {
     match Parser::request(cfg).feed(head).ok()?.event {
         Progress::Head(m) => Some(m),
         _ => None,

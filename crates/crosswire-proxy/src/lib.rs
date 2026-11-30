@@ -31,8 +31,8 @@ pub use handler::{
     BoxFuture, Decision, ExchangeTag, Handler, HeldRequest, HeldResponse, NoopHandler,
 };
 pub use intercept::{
-    EditedBytes, HeldBytes, HeldSummary, Intercept, InterceptError, InterceptRules, OnTimeout,
-    Overflow,
+    EditedBytes, HeldBytes, HeldKind, HeldSummary, Intercept, InterceptError, InterceptRules,
+    OnTimeout, Overflow, ResponseOnTimeout,
 };
 pub use limits::{ProxyLimits, ProxyLimitsBuilder};
 #[doc(hidden)]

@@ -33,15 +33,23 @@ pub enum Decision {
     Forward,
     /// Drop the exchange and close both connections.
     Drop,
-    /// Forward edited bytes instead of the original: `head` and optional
-    /// `body` go upstream, and `changes` are recorded on the request's
-    /// diffs. Only produced for an editable (buffered) request.
+    /// Forward edited bytes instead of the original. Only produced for an
+    /// editable (buffered) message.
+    ///
+    /// For a request, `head` and optional `body` go upstream as given, are
+    /// recorded as the canonical request, and `changes` are recorded on its
+    /// diffs. For a response, the body is framed by the edited head (one
+    /// chunk plus the original trailers when it is still chunked, else as
+    /// given); the upstream bytes stay canonical and the relay records the
+    /// edit as response diffs against them. A response edit that changes
+    /// `Content-Length`, `Transfer-Encoding` or `Connection` closes the
+    /// client connection after it.
     Modify {
-        /// The request head to send upstream and record as canonical.
+        /// The head to send.
         head: Bytes,
-        /// The request body to send upstream, if any.
+        /// The body to send (the payload, de-chunked, for a response).
         body: Option<Bytes>,
-        /// The edits from the original request to the forwarded bytes.
+        /// The edits from the original message to the forwarded bytes.
         changes: Vec<Change>,
     },
     /// Answer the client with a proxy-generated 504 (a hold timed out).
@@ -71,7 +79,10 @@ impl ExchangeTag {
 /// future returned by [`Handler::on_request`] must not outlive these
 /// borrows.
 pub struct HeldRequest<'a> {
-    /// The request head as the client sent it.
+    /// The request head. For a request [`Handler::holds`] chose to hold,
+    /// the upstream form (ADR-0008): origin-form, with the proxy's own
+    /// headers (`Proxy-Authorization`, `Proxy-Connection`) removed, which is
+    /// what [`Decision::Forward`] sends. Otherwise as the client sent it.
     pub head: &'a RawMessage,
     /// The request body, present only when it was buffered (fit under
     /// `intercept_hold` and the request is [`editable`](Self::editable)).
@@ -96,11 +107,17 @@ pub struct HeldRequest<'a> {
 pub struct HeldResponse<'a> {
     /// The final response head as received from upstream.
     pub head: &'a RawMessage,
-    /// The head of the request this response answers.
+    /// The head of the request this response answers, as the client sent it.
     pub req_head: &'a RawMessage,
-    /// The response body, present only when it was buffered (the response
-    /// is [`editable`](Self::editable)).
+    /// The response payload (de-chunked for a chunked body), present only
+    /// when it was buffered (the response is [`editable`](Self::editable)).
     pub body: Option<&'a Bytes>,
+    /// The upstream connection facts.
+    pub conn: &'a ConnectionInfo,
+    /// Whether the upstream connection speaks TLS.
+    pub tls: bool,
+    /// The upstream port.
+    pub port: u16,
     /// The exchange, as tagged on its request.
     pub tag: ExchangeTag,
     /// The scope verdict for this exchange.
@@ -125,9 +142,13 @@ pub trait Handler: Send + Sync {
     fn on_request<'a>(&'a self, req: HeldRequest<'a>) -> BoxFuture<'a, Decision>;
     /// Whether this response will be held, decided from the final response
     /// head, the request head and the exchange's tag (cheap and
-    /// synchronous). Only when it returns `true` does the relay call
-    /// [`on_response`](Handler::on_response) before forwarding the response.
-    /// The default never holds, so responses stream through.
+    /// synchronous). Only when it returns `true` does the relay buffer the
+    /// body (up to `intercept_hold`) and call
+    /// [`on_response`](Handler::on_response) before forwarding any of it.
+    /// Never asked for an interim (1xx) response, a `101` or the answer to a
+    /// `CONNECT`. A chunked or until-close body that turns out larger than
+    /// the hold limit is forwarded as it is read, without a hold. The
+    /// default never holds, so responses stream through.
     fn holds_response(
         &self,
         _tag: ExchangeTag,

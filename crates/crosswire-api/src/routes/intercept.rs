@@ -78,11 +78,14 @@ impl RulesDto {
                 ))
             }
         };
+        // The response fields are not in the DTO yet (0.2 Task 4): they
+        // keep their defaults, so responses are held only on demand.
         Ok(InterceptRules {
             skip_extensions: self.skip_extensions,
             skip_out_of_scope: self.skip_out_of_scope,
             overflow,
             on_timeout,
+            ..InterceptRules::default()
         })
     }
 }
@@ -223,6 +226,13 @@ fn map_err(e: InterceptError) -> ApiError {
             "edit_invalid",
             format!("edited request does not parse: {err}"),
         ),
+        InterceptError::NoStatus => {
+            ApiError::unprocessable("edit_invalid", "edited response head has no status line")
+        }
+        InterceptError::NotARequest => ApiError::bad_request(
+            "not_a_request",
+            "only a held request can ask for its response to be held",
+        ),
         _ => ApiError::internal("intercept error"),
     }
 }
@@ -270,7 +280,10 @@ pub async fn forward_held(
         }
         (None, None) => None,
     };
-    state.intercept.forward(id, edited).map_err(map_err)?;
+    state
+        .intercept
+        .forward(id, edited, false)
+        .map_err(map_err)?;
     Ok(StatusCode::OK)
 }
 

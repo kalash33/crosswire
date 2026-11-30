@@ -123,11 +123,7 @@ pub(crate) enum BufferOutcome {
     /// The body passed the limit: the head (when given; `head_sent`) and
     /// every wire byte were written to the peer unmodified, and the pump
     /// relayed the rest, ending as `end`.
-    Spilled {
-        head_sent: bool,
-        #[allow(dead_code, reason = "read once the response path buffers (0.2 Task 3)")]
-        end: PumpEnd,
-    },
+    Spilled { head_sent: bool, end: PumpEnd },
     /// Nothing was read; the body streams.
     NotBuffered(SkipReason),
 }
