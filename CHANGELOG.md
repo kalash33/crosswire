@@ -30,6 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Intercept rules are now saved with the project and survive a restart. Whether
   intercept is on is still not saved: it always starts off.
+- A held request is now shown as it will be sent upstream: an origin-form
+  target, without the proxy's own `Proxy-Authorization` and `Proxy-Connection`
+  headers. Edits apply to that form.
+- A held request or response whose browser connection closes now leaves the
+  queue at once and is recorded as an error, instead of waiting for the hold
+  timeout. Time spent held no longer counts towards the exchange's total time
+  limit.
+- An edited response whose body no longer matches its head's framing (or whose
+  edit changes `Content-Length`, `Transfer-Encoding` or `Connection`) is sent as
+  given, and the browser connection is closed after it.
 
 ### Fixed
 
