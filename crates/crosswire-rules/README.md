@@ -80,5 +80,37 @@ target's rules in list order. Each compiled rule carries atomic counters
 (`hits`, `messages`, `failed`, `capped`, `skipped` by reason) that start at
 zero on every compile.
 
+## Applying
+
+`Compiled::apply_head` runs the start-line and header rules of one side, in
+list order, through `crosswire_h1::apply_edits`; `Compiled::apply_body` runs
+the body rules on a whole, de-chunked body. Each returns the new bytes, the
+`Change` list (reason `match-replace` with the rule id) and one outcome per
+rule: `Applied { hits }`, `NoMatch`, `Skipped(reason)`, `Failed` or
+`Capped`.
+
+| Target | Matched against | Empty pattern | Empty result |
+|---|---|---|---|
+| start line | the start line, no terminator | inserts at every position | refused at validation |
+| header | each field line, no terminator (`^`/`$` anchor the line) | adds the replacement as a new line | removes the line |
+| body | the whole body | inserts at every position | empty body |
+
+- A head rule whose output does not re-parse, or whose edit moves the end of
+  the head, is `Failed`; a rule past 10,000 hits, or a body past
+  `max(input, hold limit) + 1 MiB` for the whole stage, is `Capped`. Either
+  way the rule's output is discarded and the next rule sees the previous
+  output (fail-open).
+- `StageOut::framing_touched` is set when an applied rule changed a
+  `Content-Length`, `Transfer-Encoding` or `Connection` line or the parsed
+  framing; the relay then closes or does not reuse the connection.
+- `body_rules_apply` says whether a head's framing allows body rules (one
+  `Content-Length` line, chunked, or until-close; never conflicting
+  framing). After a body rule changed the body, `content_length_fixup`
+  updates the length and `rechunk_single` re-emits a chunked body as one
+  chunk with the original trailers.
+- `replay_forward` and `undo_reverse` are the `diffs` contract (format.md,
+  ADR-0008): a response replays its changes forward from the canonical
+  bytes, a request undoes them in reverse.
+
 [`RuleSet`]: crate::RuleSet
 [`Rule`]: crate::Rule

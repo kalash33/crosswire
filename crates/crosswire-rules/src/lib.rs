@@ -13,24 +13,35 @@
 //!   for variables, D6);
 //! - validation ([`validate`], [`RuleLimits`], [`ErrorCode`]) and compilation
 //!   ([`RuleSet::compile`] into a [`Compiled`] set with a per-target index, the
-//!   fast-path [`TargetMask`] and per-rule [`RuleStats`]).
+//!   fast-path [`TargetMask`] and per-rule [`RuleStats`]);
+//! - applying a compiled set ([`Compiled::apply_head`],
+//!   [`Compiled::apply_body`]) under hit and output caps, with the framing
+//!   fix-ups ([`content_length_fixup`], [`rechunk_single`]) and the diff
+//!   replay contract ([`replay_forward`], [`undo_reverse`]).
 //!
 //! Regexes are `regex::bytes` (linear time) built under fixed limits: 1 MiB
 //! compiled size, 2 MiB lazy-DFA cache and nesting depth 64 per rule, 16 MiB
 //! for the enabled rules together (D11).
 
+mod apply;
 mod compile;
 mod document;
+mod fixup;
 mod model;
 mod template;
 mod validate;
 
+pub use apply::{
+    body_rules_apply, offset_changes, replay_forward, undo_reverse, BodyOut, RuleOutcome,
+    RuleReport, StageOut,
+};
 pub use compile::{
     Compiled, CompiledRule, RuleStats, SkipReason, SkippedCounts, StatsSnapshot, TargetMask,
 };
 pub use document::{
     document_to_string, parse_document, DocumentError, DOCUMENT_FORMAT, DOCUMENT_VERSION,
 };
+pub use fixup::{content_length_fixup, rechunk_single};
 pub use model::{AppliesTo, Matcher, Part, Rule, RuleSet, Side, Target};
 pub use template::{Piece, Template, TemplateError, MAX_GROUP};
 pub use validate::{validate, ErrorCode, RuleError, RuleLimits};

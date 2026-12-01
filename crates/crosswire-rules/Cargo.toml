@@ -20,3 +20,11 @@ ulid = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 bytes = { version = "1" }
+
+[dev-dependencies]
+proptest = "1"
+criterion = { version = "0.8", default-features = false }
+
+[[bench]]
+name = "apply"
+harness = false

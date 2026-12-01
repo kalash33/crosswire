@@ -306,6 +306,8 @@ pub struct Compiled {
     in_scope: [TargetMask; 2],
     /// Per side: parts wanted by `applies_to: all` rules (any other scope).
     any_scope: [TargetMask; 2],
+    /// The limits the set was compiled under; apply-time caps come from here.
+    limits: RuleLimits,
 }
 
 impl RuleSet {
@@ -319,6 +321,7 @@ impl RuleSet {
         let mut charged = 0usize;
         let mut out = Compiled {
             enabled: self.enabled,
+            limits: limits.clone(),
             ..Compiled::default()
         };
         for (rule, checked) in self.rules.iter().zip(checked) {
@@ -371,6 +374,12 @@ impl Compiled {
     /// The master switch.
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// The limits the set was compiled under (hit and body-growth caps
+    /// apply at apply time).
+    pub fn limits(&self) -> &RuleLimits {
+        &self.limits
     }
 
     /// Which parts of a message on `side` with scope state `scope` some rule

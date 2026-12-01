@@ -625,9 +625,11 @@ name = "crosswire-rules"
 version = "0.1.2"
 dependencies = [
  "bytes",
+ "criterion",
  "crosswire-core",
  "crosswire-h1",
  "crosswire-model",
+ "proptest",
  "regex",
  "serde",
  "serde_json",

@@ -1,0 +1,160 @@
+//! Apply-time limits (spec §7.2-§7.3): hit caps, output caps and linear
+//! time on pathological patterns. Timings here are debug-mode smoke checks
+//! with generous bounds; `benches/apply.rs` holds the tight numbers.
+mod common;
+
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use common::{lit, re, req, set, set_with, whole};
+use crosswire_h1::ParserConfig;
+use crosswire_model::ScopeState;
+use crosswire_rules::{RuleLimits, RuleOutcome, Side, Target};
+use ulid::Ulid;
+
+const MIB: usize = 1 << 20;
+
+#[test]
+fn empty_match_hits_capped() {
+    // `x*` matches the empty string at every position: 20,001 hits on a
+    // 20,000-byte body, past the 10,000 cap.
+    let c = set(vec![re(1, Target::ResponseBody, "x*", "y")]);
+    let input = Bytes::from(vec![b'a'; 20_000]);
+    let out = c.apply_body(&input, Side::Response, ScopeState::In, 4 * MIB);
+    assert_eq!(out.per_rule[0].outcome, RuleOutcome::Capped);
+    assert_eq!(out.body, input, "a capped rule leaves its input");
+    assert!(out.changes.is_empty());
+    let s = c.stats_of(Ulid(1)).unwrap();
+    assert_eq!((s.capped, s.hits, s.messages), (1, 0, 0));
+
+    // Exactly at the cap is allowed.
+    let input = Bytes::from(vec![b'a'; 9_999]);
+    let out = c.apply_body(&input, Side::Response, ScopeState::In, 4 * MIB);
+    assert_eq!(
+        out.per_rule[0].outcome,
+        RuleOutcome::Applied { hits: 10_000 }
+    );
+    assert_eq!(out.body.len(), 9_999 + 10_000);
+}
+
+#[test]
+fn head_hits_capped() {
+    let limits = RuleLimits {
+        max_hits: 3,
+        ..RuleLimits::default()
+    };
+    let c = set_with(vec![lit(1, Target::RequestHeader, "a", "b")], &limits);
+    let msg = req(b"GET / HTTP/1.1\r\nHost: x\r\nX: aa\r\nY: aa\r\n\r\n");
+    let out = c.apply_head(
+        &msg,
+        Side::Request,
+        ScopeState::In,
+        &ParserConfig::default(),
+        None,
+    );
+    assert_eq!(out.per_rule[0].outcome, RuleOutcome::Capped);
+    assert_eq!(whole(&out.message), whole(&msg));
+}
+
+#[test]
+fn body_output_capped_leaves_input() {
+    let limits = RuleLimits {
+        body_growth: 1024,
+        ..RuleLimits::default()
+    };
+    let c = set_with(
+        vec![
+            lit(1, Target::ResponseBody, "a", &"b".repeat(100)),
+            lit(2, Target::ResponseBody, "a", "c"),
+        ],
+        &limits,
+    );
+    // 100 hits x 99 extra bytes is 9,900 bytes of growth, past
+    // max(100, 2048) + 1024.
+    let input = Bytes::from(vec![b'a'; 100]);
+    let out = c.apply_body(&input, Side::Response, ScopeState::In, 2048);
+    assert_eq!(out.per_rule[0].outcome, RuleOutcome::Capped);
+    // The next rule runs on the unchanged input.
+    assert_eq!(out.per_rule[1].outcome, RuleOutcome::Applied { hits: 100 });
+    assert_eq!(&out.body[..], &[b'c'; 100][..]);
+    // With room under the hold limit, the same rule applies.
+    let out = c.apply_body(&input, Side::Response, ScopeState::In, 16 * 1024);
+    assert_eq!(out.per_rule[0].outcome, RuleOutcome::Applied { hits: 100 });
+    assert_eq!(out.body.len(), 10_000);
+}
+
+#[test]
+fn growth_does_not_compound_across_rules() {
+    // Each rule alone fits the cap, but the stage as a whole may not grow
+    // past max(input, hold) + growth of the original input.
+    let limits = RuleLimits {
+        body_growth: 1000,
+        ..RuleLimits::default()
+    };
+    let c = set_with(
+        vec![
+            lit(1, Target::ResponseBody, "a", "aaaaaa"),
+            lit(2, Target::ResponseBody, "b", "bbbbbb"),
+        ],
+        &limits,
+    );
+    let mut input = vec![b'a'; 150];
+    input.extend_from_slice(&[b'b'; 150]);
+    let out = c.apply_body(&Bytes::from(input), Side::Response, ScopeState::In, 0);
+    // Rule 1 grows by 750 (fits 300 + 1000), rule 2 by another 750 (does not).
+    assert_eq!(out.per_rule[0].outcome, RuleOutcome::Applied { hits: 150 });
+    assert_eq!(out.per_rule[1].outcome, RuleOutcome::Capped);
+    assert!(out.body.len() <= 300 + 1000);
+}
+
+#[test]
+fn default_bounds_hold() {
+    // A 64 KiB replacement on every byte cannot run away: it is capped at
+    // max(input, hold) + 1 MiB and the input comes back.
+    let c = set(vec![lit(
+        1,
+        Target::ResponseBody,
+        "a",
+        &"z".repeat(64 * 1024),
+    )]);
+    let input = Bytes::from(vec![b'a'; 64]);
+    let out = c.apply_body(&input, Side::Response, ScopeState::In, 1024);
+    assert_eq!(out.per_rule[0].outcome, RuleOutcome::Capped);
+    assert_eq!(out.body, input);
+    let lim = RuleLimits::default();
+    assert_eq!(lim.max_hits, 10_000);
+    assert_eq!(lim.body_growth, MIB);
+}
+
+/// The best of three runs of one body pass.
+fn time_pass(c: &crosswire_rules::Compiled, body: &Bytes) -> Duration {
+    (0..3)
+        .map(|_| {
+            let t = Instant::now();
+            let out = c.apply_body(body, Side::Response, ScopeState::In, 4 * MIB);
+            std::hint::black_box(out);
+            t.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
+fn pathological_patterns_are_linear() {
+    let one = Bytes::from(vec![b'a'; MIB]);
+    let four = Bytes::from(vec![b'a'; 4 * MIB]);
+    for pattern in ["(a|aa)*c", ".*.*.*=", "x*"] {
+        let c = set(vec![re(1, Target::ResponseBody, pattern, "-")]);
+        let t1 = time_pass(&c, &one);
+        let t4 = time_pass(&c, &four);
+        // Debug build: generous absolute bound; the ratio is what shows a
+        // super-linear blow-up (a backtracking engine would be quadratic or
+        // exponential here).
+        assert!(t4 < Duration::from_secs(20), "{pattern}: {t4:?} on 4 MiB");
+        let ratio = t4.as_secs_f64() / t1.as_secs_f64().max(1e-6);
+        assert!(
+            ratio <= 5.0 || t4 < Duration::from_millis(5),
+            "{pattern}: 4 MiB {t4:?} vs 1 MiB {t1:?} (ratio {ratio:.2})"
+        );
+    }
+}
