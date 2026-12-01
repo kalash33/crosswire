@@ -1,0 +1,22 @@
+[package]
+name = "crosswire-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Match-and-replace rules for Crosswire"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+crosswire-core = { path = "../crosswire-core" }
+crosswire-h1 = { path = "../crosswire-h1" }
+crosswire-model = { path = "../crosswire-model" }
+regex = { workspace = true }
+ulid = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+bytes = { version = "1" }

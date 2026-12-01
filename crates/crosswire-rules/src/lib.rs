@@ -1,0 +1,36 @@
+//! Match-and-replace rules for Crosswire: ordered, scoped, individually
+//! switchable rules that rewrite request and response start lines, header
+//! lines and bodies in the proxy.
+//!
+//! This crate is pure: no I/O and no async runtime. It holds
+//!
+//! - the rule model ([`RuleSet`], [`Rule`], [`Target`], [`Matcher`],
+//!   [`AppliesTo`]);
+//! - the persisted v1 document ([`parse_document`], [`document_to_string`]),
+//!   which is both the project's `match_replace` setting and the
+//!   import/export file;
+//! - the replacement [`Template`] (`$$`, `$N`, `${N}`; `${ident}` is reserved
+//!   for variables, D6);
+//! - validation ([`validate`], [`RuleLimits`], [`ErrorCode`]) and compilation
+//!   ([`RuleSet::compile`] into a [`Compiled`] set with a per-target index, the
+//!   fast-path [`TargetMask`] and per-rule [`RuleStats`]).
+//!
+//! Regexes are `regex::bytes` (linear time) built under fixed limits: 1 MiB
+//! compiled size, 2 MiB lazy-DFA cache and nesting depth 64 per rule, 16 MiB
+//! for the enabled rules together (D11).
+
+mod compile;
+mod document;
+mod model;
+mod template;
+mod validate;
+
+pub use compile::{
+    Compiled, CompiledRule, RuleStats, SkipReason, SkippedCounts, StatsSnapshot, TargetMask,
+};
+pub use document::{
+    document_to_string, parse_document, DocumentError, DOCUMENT_FORMAT, DOCUMENT_VERSION,
+};
+pub use model::{AppliesTo, Matcher, Part, Rule, RuleSet, Side, Target};
+pub use template::{Piece, Template, TemplateError, MAX_GROUP};
+pub use validate::{validate, ErrorCode, RuleError, RuleLimits};

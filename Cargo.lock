@@ -621,6 +621,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crosswire-rules"
+version = "0.1.2"
+dependencies = [
+ "bytes",
+ "crosswire-core",
+ "crosswire-h1",
+ "crosswire-model",
+ "regex",
+ "serde",
+ "serde_json",
+ "ulid 3.0.0",
+]
+
+[[package]]
 name = "crosswire-scope"
 version = "0.1.2"
 dependencies = [
