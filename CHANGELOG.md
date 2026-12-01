@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/kalash33/crosswire/compare/v0.1.2...v0.1.3) - 2026-12-01
+
+### Added
+
+- *(api)* response intercept fields and persisted intercept rules
+
+### Internal
+
+- *(ui)* rebuild the bundle for response intercept
+- *(ui)* rebuild embedded bundle for the ui-deps bump
+
 ### Added
 
 - Response intercept. Intercept can now hold a response before it reaches the
