@@ -581,3 +581,88 @@ async fn client_tls<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .ok()
 }
+
+/// A match-and-replace load for the perf gates, chosen by
+/// `CROSSWIRE_PERF_RULES` (spec §6):
+///
+/// - `head20`: 20 enabled header rules, 10 per side, half literal and half
+///   regex. One per side adds a header line; the others scan every field
+///   line and match nothing, so the whole head pass runs on each message.
+///   The p50 and throughput gates still assert under
+///   `CROSSWIRE_PERF_ASSERT=1`.
+/// - `body5`: 5 response-body rules over the 16 KiB `Content-Length` body
+///   (buffering on), plain patterns: two rewrite part of the body, three
+///   scan all of it without a hit. Report-only: the time to buffer the
+///   body is expected.
+///
+/// Unset (or empty): no rules, the fast path. Any other value panics, so
+/// a typo never silently measures the fast path.
+pub fn perf_rules() -> Option<(&'static str, crosswire_rules::Compiled)> {
+    use crosswire_rules::{AppliesTo, Matcher, Rule, RuleLimits, RuleSet, Target};
+    let mut n = 0u128;
+    let mut rule = |target: Target, regex: bool, pattern: &str, replace: &str| {
+        n += 1;
+        let matcher = if regex {
+            Matcher::Regex {
+                pattern: pattern.to_owned(),
+                case_insensitive: false,
+            }
+        } else {
+            Matcher::Literal {
+                text: pattern.to_owned(),
+                case_insensitive: false,
+            }
+        };
+        Rule {
+            id: ulid::Ulid(n),
+            name: format!("perf {n}"),
+            enabled: true,
+            target,
+            matcher,
+            replace: replace.to_owned(),
+            applies_to: AppliesTo::All,
+            comment: String::new(),
+        }
+    };
+    let (name, rules) = match std::env::var("CROSSWIRE_PERF_RULES").as_deref() {
+        Err(_) | Ok("") => return None,
+        Ok("head20") => {
+            let mut rules = Vec::new();
+            for target in [Target::RequestHeader, Target::ResponseHeader] {
+                rules.push(rule(target.clone(), true, "", "X-Perf-Added: 1"));
+                for i in 0..9 {
+                    let regex = i % 2 == 0;
+                    let pattern = if regex {
+                        format!("^X-Never-{i}: .*$")
+                    } else {
+                        format!("X-Never-Literal-{i}: 1")
+                    };
+                    rules.push(rule(target.clone(), regex, &pattern, "X-Gone: 1"));
+                }
+            }
+            ("head20", rules)
+        }
+        Ok("body5") => {
+            // Plain patterns, few hits and same-length replacements (the
+            // body is 16 KiB of `a`, and the load client reads exactly that
+            // many body bytes). Two rules change it and three scan it all
+            // without a hit.
+            let rules = vec![
+                rule(Target::ResponseBody, true, r"\Aa{64}", &"b".repeat(64)),
+                rule(Target::ResponseBody, false, "bbbb", "cccc"),
+                rule(Target::ResponseBody, false, "zzz", "y"),
+                rule(Target::ResponseBody, true, "(?i)never[0-9]+", "x"),
+                rule(Target::ResponseBody, true, "q{2,}", "r"),
+            ];
+            ("body5", rules)
+        }
+        Ok(other) => panic!("CROSSWIRE_PERF_RULES={other}: expected head20 or body5"),
+    };
+    let compiled = RuleSet {
+        enabled: true,
+        rules,
+    }
+    .compile(&RuleLimits::default())
+    .expect("the perf rules compile");
+    Some((name, compiled))
+}

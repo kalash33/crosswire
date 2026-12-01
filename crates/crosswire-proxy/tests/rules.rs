@@ -1003,3 +1003,17 @@ async fn held_response_is_post_rule() {
         "HTTP/1.1 200 OK\r\nX-A: 2\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef"
     );
 }
+
+/// A body rule on a keep-alive connection: each response is buffered,
+/// rewritten and sent, and the connection carries the next exchange.
+#[tokio::test]
+async fn keep_alive_body_rule_serves_next_exchange() {
+    let rules = compile(true, vec![lit(1, Target::ResponseBody, "one", "ONE")]);
+    let r = rig(rules, vec![ka("one"), ka("one")]).await;
+    let mut c = r.open(&get_ka(r.port(), "/1")).await;
+    read_until(&mut c, b"ONE").await;
+    c.write_all(&get_ka(r.port(), "/2")).await.unwrap();
+    let got = read_until(&mut c, b"ONE").await;
+    assert!(contains(&got, b"ONE"));
+    assert_eq!(r.stats(1).messages, 2);
+}

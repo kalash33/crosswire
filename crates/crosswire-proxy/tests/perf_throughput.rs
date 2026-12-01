@@ -23,6 +23,11 @@
 //! share one 4-worker runtime and `TestSink` records synchronously under one
 //! mutex, so in-process figures are a conservative floor; the authoritative
 //! throughput is the maintainer `oha` run against a standalone `crosswire serve`.
+//!
+//! **Rule load.** `CROSSWIRE_PERF_RULES=head20` runs the MITM leg with 20
+//! header rules (the 5k req/s floor still asserted under
+//! `CROSSWIRE_PERF_ASSERT=1`); `CROSSWIRE_PERF_RULES=body5` with 5
+//! response-body rules, report-only. See `load::perf_rules`.
 
 #[path = "load/mod.rs"]
 mod load;
@@ -35,7 +40,7 @@ use std::time::Duration;
 
 use common::{loopback_config, ProxyHarness, UpstreamWiring};
 use crosswire_proxy::NoopHandler;
-use load::{drive_mitm, spawn_tls_echo_upstream, TlsTarget};
+use load::{drive_mitm, perf_rules, spawn_tls_echo_upstream, TlsTarget};
 
 /// Response body size (spec §13: 16 KiB).
 const BODY_LEN: usize = 16 * 1024;
@@ -57,7 +62,25 @@ async fn throughput_mitm_at_least_5k() {
     let up = spawn_tls_echo_upstream(BODY_LEN).await;
     let authority = format!("{HOST}:{}", up.addr.port());
     let wiring = UpstreamWiring::loopback(up.ca_der.clone(), up.addr.port(), &[HOST]);
-    let h = ProxyHarness::start_wired(loopback_config(), Arc::new(NoopHandler), wiring).await;
+    // `CROSSWIRE_PERF_RULES=head20|body5` loads match-and-replace rules
+    // (spec §6); unset, the proxy runs with no rules (the fast path).
+    let rules = perf_rules();
+    let rules_name = rules.as_ref().map_or("none", |(name, _)| *name);
+    let h = match rules {
+        Some((_, compiled)) => {
+            ProxyHarness::start_ruled(
+                loopback_config(),
+                Arc::new(NoopHandler),
+                wiring,
+                common::empty_scope(),
+                Arc::new(crosswire_proxy::RulesHandle::new(compiled)),
+            )
+            .await
+        }
+        None => ProxyHarness::start_wired(loopback_config(), Arc::new(NoopHandler), wiring).await,
+    };
+    // `body5` buffers every body, so its cost is reported, never asserted.
+    let assert_rules = rules_name != "body5";
 
     let stats = drive_mitm(
         TlsTarget::ViaMitm {
@@ -93,14 +116,14 @@ async fn throughput_mitm_at_least_5k() {
     let rps = stats.reqs_per_sec();
     println!(
         "SUMMARY throughput mitm_rps={rps:.0} reqs={} elapsed_ms={} p50_us={} p99_us={} \
-         conns={CONNS} recorded={recorded}",
+         conns={CONNS} recorded={recorded} rules={rules_name}",
         stats.reqs,
         stats.elapsed.as_millis(),
         stats.p50_us,
         stats.p99_us,
     );
 
-    if assert_enabled() {
+    if assert_rules && assert_enabled() {
         assert!(
             rps >= MIN_RPS,
             "MITM throughput {rps:.0} req/s is below the {MIN_RPS:.0} req/s gate \

@@ -29,6 +29,11 @@
 //! added-latency figure is a maintainer-run `oha`-vs-direct measurement against
 //! a standalone `crosswire serve` (separate-process load generator, real async
 //! writer) on the reference machines, wired in a later task (Task 5).
+//!
+//! **Rule load.** `CROSSWIRE_PERF_RULES=head20` runs the proxy with 20
+//! header rules (still asserted under `CROSSWIRE_PERF_ASSERT=1`);
+//! `CROSSWIRE_PERF_RULES=body5` with 5 response-body rules, which buffer
+//! every body (report-only). See `load::perf_rules`.
 
 #[path = "load/mod.rs"]
 mod load;
@@ -40,7 +45,7 @@ use std::time::Duration;
 
 use common::{loopback_config, ProxyHarness, UpstreamWiring};
 use crosswire_proxy::NoopHandler;
-use load::{drive_mitm, spawn_tls_echo_upstream, TlsTarget};
+use load::{drive_mitm, perf_rules, spawn_tls_echo_upstream, TlsTarget};
 
 /// Response body size (spec §13: 16 KiB).
 const BODY_LEN: usize = 16 * 1024;
@@ -75,7 +80,25 @@ async fn added_latency_under_2ms() {
     // and the harness sink records it. The proxy resolves `u.test` to loopback
     // and allows the upstream port.
     let wiring = UpstreamWiring::loopback(up.ca_der.clone(), up.addr.port(), &[HOST]);
-    let h = ProxyHarness::start_wired(loopback_config(), Arc::new(NoopHandler), wiring).await;
+    // `CROSSWIRE_PERF_RULES=head20|body5` loads match-and-replace rules
+    // (spec §6); unset, the proxy runs with no rules (the fast path).
+    let rules = perf_rules();
+    let rules_name = rules.as_ref().map_or("none", |(name, _)| *name);
+    let h = match rules {
+        Some((_, compiled)) => {
+            ProxyHarness::start_ruled(
+                loopback_config(),
+                Arc::new(NoopHandler),
+                wiring,
+                common::empty_scope(),
+                Arc::new(crosswire_proxy::RulesHandle::new(compiled)),
+            )
+            .await
+        }
+        None => ProxyHarness::start_wired(loopback_config(), Arc::new(NoopHandler), wiring).await,
+    };
+    // `body5` buffers every body, so its cost is reported, never asserted.
+    let assert_rules = rules_name != "body5";
 
     // Via the proxy: CONNECT tunnel, then client TLS trusting the proxy CA
     // (the proxy mints the leaf), relayed and recorded to the same upstream.
@@ -122,7 +145,7 @@ async fn added_latency_under_2ms() {
         "SUMMARY added_latency \
          p50_direct_us={} p50_proxy_us={} p50_delta_us={} \
          p99_direct_us={} p99_proxy_us={} p99_delta_us={} \
-         (direct: reqs={} {:.0}rps; proxy: reqs={} {:.0}rps; recorded={})",
+         (direct: reqs={} {:.0}rps; proxy: reqs={} {:.0}rps; recorded={}) rules={}",
         direct.p50_us,
         proxy.p50_us,
         p50_delta_us,
@@ -134,6 +157,7 @@ async fn added_latency_under_2ms() {
         proxy.reqs,
         proxy.reqs_per_sec(),
         recorded,
+        rules_name,
     );
 
     // Report-only unless the maintainer gate asks for the hard assertion. The
@@ -141,7 +165,7 @@ async fn added_latency_under_2ms() {
     // p99 is reported but not asserted (see the module docs: in-process
     // queueing/contention dominated, authoritative figure comes from the
     // out-of-process `oha` gate).
-    if std::env::var("CROSSWIRE_PERF_ASSERT").as_deref() == Ok("1") {
+    if assert_rules && std::env::var("CROSSWIRE_PERF_ASSERT").as_deref() == Ok("1") {
         assert!(
             p50_delta_us < 2000,
             "steady-state added p50 latency {p50_delta_us} us exceeds the 2000 us gate \
