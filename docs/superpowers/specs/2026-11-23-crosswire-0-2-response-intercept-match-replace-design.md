@@ -127,10 +127,13 @@ response: parse final head ─► response head rules ─► buffer body if (hol
 
 ### 3.3 Framing fix-ups after an edit
 
-- **Content-Length.** When a body rule or an operator edit changes the body length and the message is
+- **Content-Length.** When a body **rule** changes the body length and the message is
   framed by `Content-Length` (no `Transfer-Encoding`), `content_length_edit` (`edit.rs:237`)
   updates the first `Content-Length`. The change is recorded with reason `content-length`. This is
   never done when `Transfer-Encoding` is present (the same rule as repeater assisted mode, design.md §7.2).
+  An **operator edit** is sent as given (§3.6.3): there is no automatic fix-up. If the edited
+  response's body does not fit its own framing, the relay sends the bytes and then closes the client
+  connection (implemented in 34d81eb).
 - **Chunked (D5).** A modified chunked body is sent as **one chunk** with `BodyEncoder`
   (`crates/crosswire-h1/src/writer.rs:29-70`), followed by the original trailers and the
   terminator, and `Transfer-Encoding` is kept. An *unmodified* buffered body is forwarded as its
