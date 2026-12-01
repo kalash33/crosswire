@@ -16,9 +16,12 @@ use common::{
 };
 use crosswire_core::{Change, ChangeReason};
 use crosswire_model::{Diff, Exchange, ExchangeSink, Message, ScopeState};
-use crosswire_proxy::{Budget, Handler, Intercept, InterceptRules, ProxyLimits, RulesHandle};
+use crosswire_proxy::{
+    Budget, Handler, HeldKind, Intercept, InterceptRules, NoopHandler, ProxyLimits, RulesHandle,
+};
 use crosswire_rules::{
-    undo_reverse, AppliesTo, Compiled, Matcher, Rule, RuleLimits, RuleSet, StatsSnapshot, Target,
+    replay_forward, undo_reverse, AppliesTo, Compiled, Matcher, Rule, RuleLimits, RuleSet,
+    StatsSnapshot, Target,
 };
 use crosswire_scope::{Compiled as Scope, HostPattern, Rule as ScopeRule};
 use tokio::io::AsyncWriteExt;
@@ -210,6 +213,17 @@ fn ka(body: &str) -> Vec<u8> {
         body.len()
     )
     .into_bytes()
+}
+
+/// An absolute-form GET to `u.test:{port}{path}` that closes after it.
+fn get(port: u16, path: &str) -> Vec<u8> {
+    format!("GET http://u.test:{port}{path} HTTP/1.1\r\nHost: u.test\r\nConnection: close\r\n\r\n")
+        .into_bytes()
+}
+
+/// As [`get`], keep-alive.
+fn get_ka(port: u16, path: &str) -> Vec<u8> {
+    format!("GET http://u.test:{port}{path} HTTP/1.1\r\nHost: u.test\r\n\r\n").into_bytes()
 }
 
 /// The head (through the empty line) and the rest of a message.
@@ -575,4 +589,417 @@ async fn held_request_shows_post_rule_bytes() {
     read_until_close(&mut c).await;
     let want = b"POST /h HTTP/1.1\r\nHost: u.test\r\nX-A: 2\r\nContent-Length: 6\r\n\r\nabcdef";
     assert_eq!(r.wait_upstream(want.len()).await, want);
+}
+
+// -- response head and body rules ------------------------------------------
+
+/// Header rules on a response: add, replace, remove.
+#[tokio::test]
+async fn response_header_add_replace_remove() {
+    let rules = compile(
+        true,
+        vec![
+            re(1, Target::ResponseHeader, "", "X-Added: 1"),
+            re(
+                2,
+                Target::ResponseHeader,
+                "^Server: .*$",
+                "Server: crosswire",
+            ),
+            re(
+                3,
+                Target::ResponseHeader,
+                "^Content-Security-Policy:.*$",
+                "",
+            ),
+        ],
+    );
+    let upstream = b"HTTP/1.1 200 OK\r\nServer: nginx\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    let r = rig(rules, vec![upstream.to_vec()]).await;
+    let got = r.send(&get(r.port(), "/r")).await;
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        "HTTP/1.1 200 OK\r\nServer: crosswire\r\nContent-Length: 2\r\nConnection: close\r\nX-Added: 1\r\n\r\nok"
+    );
+    let ex = r.recorded(1).await;
+    let response = ex[0].response().unwrap();
+    assert_eq!(
+        canonical(response),
+        upstream,
+        "canonical = the upstream bytes"
+    );
+    assert_eq!(r.reservations(), 0, "head rules buffer nothing");
+}
+
+/// A response body rule under `Content-Length`: rewritten, length fixed up,
+/// one reservation, and the canonical response is the upstream bytes.
+#[tokio::test]
+async fn cl_fixup_after_body_rule() {
+    let rules = compile(
+        true,
+        vec![lit(1, Target::ResponseBody, "user", "administrator")],
+    );
+    let upstream = resp(r#"{"role":"user"}"#);
+    let r = rig(rules, vec![upstream.clone()]).await;
+    let got = r.send(&get(r.port(), "/b")).await;
+    let body = br#"{"role":"administrator"}"#;
+    let (head, rest) = split(&got);
+    assert_eq!(rest, body);
+    assert!(contains(
+        head,
+        format!("Content-Length: {}\r\n", body.len()).as_bytes()
+    ));
+    assert_eq!(r.reservations(), 1);
+    assert_eq!(r.stats(1).messages, 1);
+    let ex = r.recorded(1).await;
+    let response = ex[0].response().unwrap();
+    assert_eq!(canonical(response), upstream);
+    let reasons: Vec<_> = response
+        .diffs()
+        .iter()
+        .map(|d| d.reason().clone())
+        .collect();
+    assert!(reasons.contains(&rule_reason(1)), "{reasons:?}");
+    assert!(
+        reasons.contains(&ChangeReason::ContentLength),
+        "{reasons:?}"
+    );
+}
+
+const CHUNKED_UP: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\nConnection: close\r\n\r\n3\r\nabc\r\n4;ext=1\r\ndefg\r\n0\r\nX-T: 1\r\n\r\n";
+
+/// A chunked response rewritten by a body rule goes out as one chunk with
+/// the original trailers; `Transfer-Encoding` stays and no `Content-Length`
+/// is added. The recorded diff is one whole-body replace (D5).
+#[tokio::test]
+async fn chunked_rewritten_single_chunk_trailers_kept() {
+    let rules = compile(true, vec![lit(1, Target::ResponseBody, "cd", "CCDD")]);
+    let r = rig(rules, vec![CHUNKED_UP.to_vec()]).await;
+    let got = r.send(&get(r.port(), "/c")).await;
+    let (head, rest) = split(&got);
+    assert_eq!(head, split(CHUNKED_UP).0, "the head is unchanged");
+    assert_eq!(rest, b"9\r\nabCCDDefg\r\n0\r\nX-T: 1\r\n\r\n");
+    let ex = r.recorded(1).await;
+    let response = ex[0].response().unwrap();
+    assert_eq!(canonical(response), CHUNKED_UP);
+    let diffs = response.diffs();
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_eq!(diffs[0].reason(), &rule_reason(1));
+    assert_eq!(&diffs[0].before()[..], split(CHUNKED_UP).1);
+}
+
+/// No `Content-Length` fix-up when the message is framed by
+/// `Transfer-Encoding`: the head goes out as read.
+#[tokio::test]
+async fn no_cl_fixup_with_transfer_encoding() {
+    let rules = compile(true, vec![lit(1, Target::ResponseBody, "abc", "a")]);
+    let r = rig(rules, vec![CHUNKED_UP.to_vec()]).await;
+    let got = r.send(&get(r.port(), "/c")).await;
+    let (head, rest) = split(&got);
+    assert!(!contains(head, b"Content-Length"));
+    assert!(contains(head, b"Transfer-Encoding: chunked\r\n"));
+    assert_eq!(rest, b"5\r\nadefg\r\n0\r\nX-T: 1\r\n\r\n");
+    let ex = r.recorded(1).await;
+    assert!(ex[0]
+        .response()
+        .unwrap()
+        .diffs()
+        .iter()
+        .all(|d| d.reason() != &ChangeReason::ContentLength));
+}
+
+/// A response read until the upstream closes is buffered to the end,
+/// rewritten, and the client connection closes after it.
+#[tokio::test]
+async fn until_close_buffered_then_closed() {
+    let rules = compile(true, vec![lit(1, Target::ResponseBody, "old", "new")]);
+    let upstream =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nthe old text"
+            .to_vec();
+    let r = rig(rules, vec![upstream.clone()]).await;
+    let got = r.send(&get(r.port(), "/u")).await;
+    assert_eq!(split(&got).1, b"the new text");
+    let ex = r.recorded(1).await;
+    assert_eq!(canonical(ex[0].response().unwrap()), upstream);
+}
+
+/// A chunked response over the buffer limit spills: the client gets the
+/// upstream bytes unmodified, the rule counts `too_large`.
+#[tokio::test]
+async fn over_cap_chunked_spills_unmodified() {
+    let rules = compile(true, vec![lit(1, Target::ResponseBody, "a", "b")]);
+    let mut upstream =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+    for _ in 0..16 {
+        upstream.extend_from_slice(b"400\r\n");
+        upstream.extend_from_slice(&[b'a'; 0x400]);
+        upstream.extend_from_slice(b"\r\n");
+    }
+    upstream.extend_from_slice(b"0\r\n\r\n");
+    let limits = ProxyLimits::builder().intercept_hold(4096).build();
+    let r = rig_with(
+        limits,
+        rules,
+        empty_scope(),
+        vec![upstream.clone()],
+        false,
+        InterceptRules::default(),
+    )
+    .await;
+    let got = r.send(&get(r.port(), "/big")).await;
+    assert_eq!(got, upstream, "spilled bytes are the upstream bytes");
+    assert_eq!(r.stats(1).skipped.too_large, 1);
+    assert_eq!(r.stats(1).messages, 0);
+    let ex = r.recorded(1).await;
+    assert!(ex[0].response().unwrap().diffs().is_empty());
+}
+
+/// An event stream is never buffered: its first event reaches the client
+/// while the upstream is still open, and the body rules count `streaming`.
+#[tokio::test]
+async fn sse_streams_first_bytes_early() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !contains(&head, b"\r\n\r\n") {
+            let n = tcp.read(&mut buf).await.unwrap();
+            head.extend_from_slice(&buf[..n]);
+        }
+        tcp.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nb\r\ndata: one\n\n\r\n",
+        )
+        .await
+        .unwrap();
+        let _ = released.await;
+        let _ = tcp.write_all(b"0\r\n\r\n").await;
+    });
+    let rules = compile(true, vec![lit(1, Target::ResponseBody, "one", "two")]);
+    let scope = empty_scope();
+    let wiring = UpstreamWiring {
+        extra_roots: Vec::new(),
+        allow: vec![("127.0.0.1".to_string(), port)],
+        resolve: vec![("u.test".to_string(), IpAddr::from([127, 0, 0, 1]))],
+        deny_unknown: false,
+    };
+    let handle = Arc::new(RulesHandle::new(rules));
+    let h = ProxyHarness::start_ruled(
+        loopback_config(),
+        Arc::new(NoopHandler) as Arc<dyn Handler>,
+        wiring,
+        scope,
+        Arc::clone(&handle),
+    )
+    .await;
+    let mut c = connect_raw(h.addr).await;
+    c.write_all(&get(port, "/events")).await.unwrap();
+    let got = read_until(&mut c, b"data: one").await;
+    assert!(
+        contains(&got, b"data: one"),
+        "the first event arrives unmodified"
+    );
+    let stats = handle.load().stats_of(Ulid(1)).unwrap();
+    assert_eq!(stats.skipped.streaming, 1);
+    assert_eq!(stats.messages, 0);
+    let _ = release.send(());
+}
+
+/// A `Content-Encoding: gzip` body is never rewritten (D3); the skip is
+/// counted.
+#[tokio::test]
+async fn gzip_skipped_counted() {
+    let rules = compile(true, vec![lit(1, Target::ResponseBody, "zz", "yy")]);
+    let upstream =
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\nzzzz"
+            .to_vec();
+    let r = rig(rules, vec![upstream.clone()]).await;
+    let got = r.send(&get(r.port(), "/g")).await;
+    assert_eq!(got, upstream);
+    assert_eq!(r.stats(1).skipped.encoded, 1);
+    assert_eq!(r.reservations(), 0);
+}
+
+/// Conflicting framing (`Content-Length` with `Transfer-Encoding`) gets no
+/// body rules at all: nothing buffered, nothing rewritten.
+#[tokio::test]
+async fn conflicting_framing_skips_body_rules() {
+    let rules = compile(true, vec![lit(1, Target::ResponseBody, "abc", "xyz")]);
+    let upstream = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n".to_vec();
+    let r = rig(rules, vec![upstream]).await;
+    let got = r.send(&get(r.port(), "/x")).await;
+    assert!(
+        contains(&got, b"3\r\nabc\r\n"),
+        "{}",
+        String::from_utf8_lossy(&got)
+    );
+    assert!(!contains(&got, b"xyz"));
+    assert_eq!(r.stats(1), StatsSnapshot::default(), "not run, not counted");
+    assert_eq!(r.reservations(), 0);
+}
+
+/// A response rule that touches a framing header closes the client after
+/// the response, even on a keep-alive connection.
+#[tokio::test]
+async fn framing_rule_closes_client() {
+    let rules = compile(
+        true,
+        vec![re(1, Target::ResponseHeader, "", "Connection: keep-alive")],
+    );
+    let r = rig(rules, vec![ka("hi"), ka("again")]).await;
+    let mut c = r.open(&get_ka(r.port(), "/1")).await;
+    let got = read_until_close(&mut c).await;
+    assert!(got.ends_with(b"hi"), "{}", String::from_utf8_lossy(&got));
+    assert!(contains(&got, b"Connection: keep-alive\r\n"));
+}
+
+/// Head rules apply to the upgrade request and to the `101` head (D18); the
+/// tunnel after it is opaque, so a body rule never touches its bytes.
+#[tokio::test]
+async fn upgrade_head_rewritten_tunnel_opaque() {
+    let rules = compile(
+        true,
+        vec![
+            re(1, Target::RequestHeader, "", "X-Up: 1"),
+            re(2, Target::ResponseHeader, "^X-Srv: a$", "X-Srv: b"),
+            lit(3, Target::ResponseBody, "frame", "FRAME"),
+        ],
+    );
+    let upstream = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Srv: a\r\n\r\nframe bytes".to_vec();
+    let r = rig(rules, vec![upstream]).await;
+    let port = r.port();
+    let req = format!(
+        "GET http://u.test:{port}/ws HTTP/1.1\r\nHost: u.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    );
+    let mut c = r.open(req.as_bytes()).await;
+    let got = read_until(&mut c, b"frame bytes").await;
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Srv: b\r\n\r\nframe bytes"
+    );
+    let up = r.upstream_bytes();
+    assert!(
+        contains(&up, b"X-Up: 1\r\n\r\n"),
+        "{}",
+        String::from_utf8_lossy(&up)
+    );
+    assert_eq!(r.stats(3), StatsSnapshot::default());
+    let ex = r.recorded(1).await;
+    assert!(ex[0]
+        .response()
+        .unwrap()
+        .diffs()
+        .iter()
+        .any(|d| d.reason() == &rule_reason(2)));
+}
+
+/// Interim (1xx) heads are forwarded as read; only the final head is
+/// rewritten.
+#[tokio::test]
+async fn interim_1xx_untouched() {
+    let rules = compile(
+        true,
+        vec![re(1, Target::ResponseHeader, "^X-I: a$", "X-I: b")],
+    );
+    let upstream = b"HTTP/1.1 103 Early Hints\r\nX-I: a\r\n\r\nHTTP/1.1 200 OK\r\nX-I: a\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec();
+    let r = rig(rules, vec![upstream]).await;
+    let got = r.send(&get(r.port(), "/i")).await;
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        "HTTP/1.1 103 Early Hints\r\nX-I: a\r\n\r\nHTTP/1.1 200 OK\r\nX-I: b\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    );
+}
+
+/// Replaying a response's diffs forward over its canonical (upstream)
+/// bytes gives exactly the bytes the client received (spec correction 1,
+/// end to end), for a `Content-Length` and a chunked body.
+#[tokio::test]
+async fn response_diff_replay_equals_client_bytes() {
+    fn rules() -> Compiled {
+        compile(
+            true,
+            vec![
+                re(1, Target::ResponseFirstLine, " OK$", " Fine"),
+                re(2, Target::ResponseHeader, "", "X-Added: 1"),
+                re(3, Target::ResponseHeader, "^Server: .*$", ""),
+                re(4, Target::ResponseBody, "b+", "B"),
+                lit(5, Target::ResponseBody, "c", "cc"),
+            ],
+        )
+    }
+    let cl = b"HTTP/1.1 200 OK\r\nServer: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabbbcabbbc".to_vec();
+    let mut chunked =
+        b"HTTP/1.1 200 OK\r\nServer: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_vec();
+    chunked.extend_from_slice(b"5\r\nabbbc\r\n5\r\nabbbc\r\n0\r\n\r\n");
+    for upstream in [cl, chunked] {
+        let r = rig(rules(), vec![upstream.clone()]).await;
+        let got = r.send(&get(r.port(), "/d")).await;
+        assert!(contains(&got, b"HTTP/1.1 200 Fine\r\n"));
+        assert!(contains(&got, b"aBccaBcc"));
+        let ex = r.recorded(1).await;
+        let response = ex[0].response().unwrap();
+        assert_eq!(canonical(response), upstream);
+        let replayed = replay_forward(&canonical(response), &changes(response.diffs()))
+            .expect("the diffs fit");
+        assert_eq!(
+            String::from_utf8_lossy(&replayed),
+            String::from_utf8_lossy(&got),
+            "replaying the diffs gives the client's bytes"
+        );
+    }
+}
+
+/// A held response shows the post-rule bytes; forwarding it unchanged sends
+/// them.
+#[tokio::test]
+async fn held_response_is_post_rule() {
+    let rules = compile(
+        true,
+        vec![
+            re(1, Target::ResponseHeader, "^X-A: 1$", "X-A: 2"),
+            lit(2, Target::ResponseBody, "abc", "abcdef"),
+        ],
+    );
+    let upstream =
+        b"HTTP/1.1 200 OK\r\nX-A: 1\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec();
+    let hold = InterceptRules {
+        hold_responses: true,
+        ..InterceptRules::default()
+    };
+    let r = rig_with(
+        ProxyLimits::default(),
+        rules,
+        empty_scope(),
+        vec![upstream],
+        true,
+        hold,
+    )
+    .await;
+    let mut c = r.open(&get(r.port(), "/h")).await;
+    let i = Arc::clone(&r.intercept);
+    wait_for("the held request", move || i.held().len() == 1).await;
+    let req = r.intercept.held()[0].id;
+    r.intercept.forward(req, None, false).unwrap();
+    let i = Arc::clone(&r.intercept);
+    wait_for("the held response", move || {
+        i.held().iter().any(|h| h.kind == HeldKind::Response)
+    })
+    .await;
+    let held = r.intercept.held()[0].id;
+    let bytes = r.intercept.held_bytes(held).unwrap();
+    assert_eq!(
+        &bytes.head[..],
+        b"HTTP/1.1 200 OK\r\nX-A: 2\r\nContent-Length: 6\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(bytes.body.as_deref(), Some(&b"abcdef"[..]));
+    r.intercept.forward(held, None, false).unwrap();
+    let got = read_until_close(&mut c).await;
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        "HTTP/1.1 200 OK\r\nX-A: 2\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef"
+    );
 }

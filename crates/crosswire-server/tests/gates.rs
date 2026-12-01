@@ -514,6 +514,12 @@ async fn redaction_golden() {
     let body_bearer = "SENTxBODYxBEARERxMk9pT1rYx4qD";
     let sentinels = [jwt, cookie_secret, api_key, body_at, body_ak, body_bearer];
 
+    // A match-and-replace rule rewrote this exchange's `Authorization` line,
+    // so its secret survives only in the request's diff (recorded by an
+    // in-process proxy into the same project before `serve` opens it).
+    let rule_secret = "SENTxRULExDIFFxQw3eR5tY7u";
+    let rule_id = seed_rule_rewritten_exchange(&project, upstream.port(), rule_secret).await;
+
     // Headers carry secrets caught by header-NAME redaction (Authorization,
     // Cookie, X-API-Key); the inline body carries secrets caught by VALUE
     // patterns (`access_token=`, `api_key=`, and a `Bearer ` token — the
@@ -629,9 +635,32 @@ async fn redaction_golden() {
         }
     }
 
+    // The rule-rewritten exchange: no copy, redacted or not, carries the
+    // secret its diff holds (the canonical request is the post-rule one).
+    for path in [
+        format!("/api/v1/exchanges/{rule_id}/curl?shell=sh&redacted=true"),
+        format!("/api/v1/exchanges/{rule_id}/raw?redacted=true"),
+        format!("/api/v1/exchanges/{rule_id}/raw"),
+    ] {
+        let (st, _, out) = http(api, "GET", &path, &read, None).await;
+        assert_eq!(st, 200, "{path}");
+        if !path.contains("redacted") {
+            assert!(
+                String::from_utf8_lossy(&out).contains("rewritten-by-rule"),
+                "{path} is the post-rule request"
+            );
+        }
+        assert_no_sentinels(&out, &[rule_secret], &format!("rule exchange {path}"));
+    }
+
     // Clean shutdown flushes `listener.stop` and closes the captured pipes.
     sigint_and_wait(&mut child.0);
     let output = cap.finish();
+    assert_no_sentinels(
+        output.as_bytes(),
+        &[rule_secret],
+        "process output (rule diff)",
+    );
 
     // §11.4: the logs never contain captured bytes.
     assert_no_sentinels(output.as_bytes(), &sentinels, "process stdout+stderr");
@@ -640,6 +669,7 @@ async fn redaction_golden() {
     // captured bytes.
     let audit = std::fs::read(project.join("audit.jsonl")).unwrap();
     assert_no_sentinels(&audit, &sentinels, "audit.jsonl");
+    assert_no_sentinels(&audit, &[rule_secret], "audit.jsonl (rule diff)");
 
     // The shell-quoting routine round-trips hostile bytes to exactly those bytes
     // as ONE argument for both shells. Structural: the quoted output is parsed
@@ -1143,4 +1173,280 @@ async fn spawn_upstream() -> Upstream {
         }
     });
     Upstream { addr }
+}
+
+// -- match-and-replace (gates 7 and 14) ---------------------------------------
+
+/// Starts an in-process proxy wired as `serve` wires it (its own port and the
+/// "API" port among the gate's own listener ports), with `rules` and the
+/// upstreams in `allow` allowlisted, recording into `sink`.
+async fn ruled_proxy(
+    api_port: u16,
+    allow: &[u16],
+    rules: Vec<crosswire_rules::Rule>,
+    sink: std::sync::Arc<dyn crosswire_model::ExchangeSink>,
+) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+    use std::sync::{Arc, RwLock};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let own_port = listener.local_addr().unwrap().port();
+    let mut gate = crosswire_client::DestinationGate::new(vec![own_port, api_port]);
+    // The worst case of gate 7: the API port allowlisted too.
+    gate.allow("127.0.0.1", api_port);
+    for port in allow {
+        gate.allow("127.0.0.1", *port);
+    }
+    let ca = Arc::new(crosswire_ca::Ca::generate("rules-gate").unwrap());
+    let compiled = crosswire_rules::RuleSet {
+        enabled: true,
+        rules,
+    }
+    .compile(&crosswire_rules::RuleLimits::default())
+    .unwrap();
+    let deps = crosswire_proxy::ProxyDeps {
+        issuer: Arc::new(crosswire_ca::LeafIssuer::new(
+            Arc::clone(&ca),
+            crosswire_ca::IssuerLimits::default(),
+        )),
+        ca_der: ca.cert_der(),
+        ca_pem: ca.cert_pem(),
+        ca_spki: ca.spki_sha256_base64(),
+        transport: Arc::new(crosswire_client::Transport::new(
+            Arc::new(crosswire_client::RustlsBackend::webpki_roots()),
+            Arc::new(gate),
+        )),
+        sink,
+        handler: Arc::new(crosswire_proxy::NoopHandler),
+        scope: Arc::new(RwLock::new(
+            crosswire_scope::Scope::default().compile().unwrap(),
+        )),
+        rules: Arc::new(crosswire_proxy::RulesHandle::new(compiled)),
+        resolve_override: None,
+    };
+    let proxy = crosswire_proxy::Proxy::from_listener(
+        crosswire_proxy::ProxyConfig::new(listener.local_addr().unwrap()),
+        listener,
+        deps,
+    )
+    .unwrap();
+    let addr = proxy.local_addr();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _ = proxy.run(rx).await;
+    });
+    (addr, tx)
+}
+
+fn header_rule(
+    n: u128,
+    target: crosswire_rules::Target,
+    pattern: &str,
+    replace: &str,
+) -> crosswire_rules::Rule {
+    crosswire_rules::Rule {
+        id: ulid::Ulid(n),
+        name: format!("rule {n}"),
+        enabled: true,
+        target,
+        matcher: crosswire_rules::Matcher::Regex {
+            pattern: pattern.to_owned(),
+            case_insensitive: false,
+        },
+        replace: replace.to_owned(),
+        applies_to: crosswire_rules::AppliesTo::All,
+        comment: String::new(),
+    }
+}
+
+/// Sends `req` to `proxy` and reads until it closes.
+async fn through(proxy: SocketAddr, req: &[u8]) -> Vec<u8> {
+    let mut s = TcpStream::connect(proxy).await.unwrap();
+    s.write_all(req).await.unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut resp))
+        .await
+        .expect("the proxy answers in time")
+        .unwrap();
+    resp
+}
+
+/// Gate 7 with rules: a rule that rewrites the `Host` header and the request
+/// target to the API port cannot send the request there. The destination is
+/// fixed by the client's request before any rule runs, so the request still
+/// goes to the upstream it named, and the API listener sees no connection;
+/// naming the API port directly is still refused even though it is
+/// allowlisted.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_rule_cannot_reach_api_port() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    // The "API" listener: counts every connection it gets.
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api.local_addr().unwrap().port();
+    let api_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&api_hits);
+    tokio::spawn(async move {
+        while api.accept().await.is_ok() {
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    // The upstream: records what it receives, answers 200.
+    let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = up.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let got = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = up.accept().await {
+            let got = Arc::clone(&got);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                got.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&head);
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let api_authority = format!("127.0.0.1:{api_port}");
+    let rules = vec![
+        header_rule(
+            1,
+            crosswire_rules::Target::RequestHeader,
+            "^Host: .*$",
+            &format!("Host: {api_authority}"),
+        ),
+        header_rule(
+            2,
+            crosswire_rules::Target::RequestFirstLine,
+            "^GET /",
+            &format!("GET http://{api_authority}/"),
+        ),
+    ];
+    let sink: Arc<dyn crosswire_model::ExchangeSink> = Arc::new(NullSink);
+    let (proxy, stop) = ruled_proxy(api_port, &[up_port], rules, sink).await;
+
+    let req = format!(
+        "GET http://127.0.0.1:{up_port}/api/v1/counts HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\nConnection: close\r\n\r\n"
+    );
+    let resp = through(proxy, req.as_bytes()).await;
+    let resp = String::from_utf8_lossy(&resp);
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "the upstream answered: {resp}"
+    );
+    let upstream_saw = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+    assert!(
+        upstream_saw.contains(&format!("Host: {api_authority}")),
+        "the rules ran, and the rewritten request still went upstream: {upstream_saw}"
+    );
+
+    // Naming the API port directly is refused by the gate.
+    let direct = format!(
+        "GET http://{api_authority}/api/v1/counts HTTP/1.1\r\nHost: {api_authority}\r\nConnection: close\r\n\r\n"
+    );
+    let resp = through(proxy, direct.as_bytes()).await;
+    let resp = String::from_utf8_lossy(&resp);
+    assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+    assert!(
+        resp.contains(&format!("own listener port {api_port}")),
+        "{resp}"
+    );
+    assert_eq!(
+        api_hits.load(Ordering::SeqCst),
+        0,
+        "nothing reached the API port"
+    );
+    let _ = stop.send(true);
+}
+
+/// A sink that drops everything.
+struct NullSink;
+
+impl crosswire_model::ExchangeSink for NullSink {
+    fn submit(&self, _: crosswire_model::Exchange) -> Result<(), crosswire_model::SinkError> {
+        Ok(())
+    }
+
+    fn submit_marker(&self, _: crosswire_model::Marker) -> Result<(), crosswire_model::SinkError> {
+        Ok(())
+    }
+}
+
+/// Records one exchange through a request-header rule that rewrites an
+/// `Authorization` line carrying `secret`, into the project at `project`
+/// (closed again before returning). The secret survives only in the
+/// request's diff. Returns the exchange id.
+async fn seed_rule_rewritten_exchange(project: &Path, upstream_port: u16, secret: &str) -> String {
+    let cfg = crosswire_store::StoreConfig {
+        batch_interval: Duration::from_millis(10),
+        ..crosswire_store::StoreConfig::default()
+    };
+    let store = crosswire_store::Store::open(
+        crosswire_store::Project::open_or_create(project).unwrap(),
+        cfg,
+    )
+    .unwrap();
+    let rules = vec![header_rule(
+        1,
+        crosswire_rules::Target::RequestHeader,
+        "^Authorization: Bearer .*$",
+        "Authorization: Bearer rewritten-by-rule",
+    )];
+    // An unused port stands in for the API: nothing here goes near it.
+    let (proxy, stop) = ruled_proxy(1, &[upstream_port], rules, store.sink()).await;
+    let req = format!(
+        "GET http://127.0.0.1:{upstream_port}/rule HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+    );
+    let resp = through(proxy, req.as_bytes()).await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&resp)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let id = loop {
+        let rows = store
+            .list(&crosswire_store::ExchangeFilter::default(), None, 10)
+            .unwrap()
+            .items;
+        if let Some(row) = rows.first() {
+            break row.id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the rule exchange never committed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let _ = stop.send(true);
+    let ex = store.get(id).unwrap().expect("the rule exchange");
+    let req = ex.request();
+    let in_diffs = |m: &crosswire_model::Message| {
+        m.diffs().iter().any(|d| {
+            String::from_utf8_lossy(d.before()).contains(secret)
+                || String::from_utf8_lossy(d.after()).contains(secret)
+        })
+    };
+    assert!(
+        in_diffs(req),
+        "the seed is real: the secret is in the rule's diff"
+    );
+    let redacted = crosswire_model::RedactionPolicy::default_policy().redact_message(req);
+    assert!(
+        !in_diffs(&redacted),
+        "redaction scrubs the secret from the rule's diff"
+    );
+    store.close().unwrap();
+    id.to_string()
 }
