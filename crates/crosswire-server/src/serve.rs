@@ -13,7 +13,7 @@ use crosswire_api::{
 use crosswire_ca::{IssuerLimits, LeafIssuer};
 use crosswire_client::{DestinationGate, RustlsBackend, Transport};
 use crosswire_proxy::{
-    Budget, Handler, Intercept, Proxy, ProxyAuth, ProxyConfig, ProxyDeps, ProxyLimits,
+    Budget, Handler, Intercept, Proxy, ProxyAuth, ProxyConfig, ProxyDeps, ProxyLimits, RulesHandle,
 };
 use crosswire_scope::{Compiled, Scope};
 use crosswire_store::{Project, Store, StoreConfig};
@@ -229,6 +229,9 @@ async fn serve_with_store(
         sink: store.sink(),
         handler: Arc::clone(&intercept) as Arc<dyn Handler>,
         scope: Arc::clone(&scope),
+        // No rules yet: the rules API and the stored `match_replace` set
+        // are wired in with the rules routes.
+        rules: Arc::new(RulesHandle::empty()),
         resolve_override: None,
     };
     let proxy = Proxy::from_listener(cfg, listener, deps)
