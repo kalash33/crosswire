@@ -15,35 +15,37 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use crosswire_client::{ClientError, Conn, Target};
-use crosswire_core::Diagnostic;
+use crosswire_core::{ChangeOp, ChangeReason, Diagnostic, Span};
 use crosswire_h1::{
-    BodyFraming, ParseError, Parser, ParserConfig, Progress, RawMessage, ResolutionRule,
-    ResponseContext, StartLine,
+    BodyEncoder, BodyFraming, ParseError, Parser, ParserConfig, Progress, RawMessage,
+    ResolutionRule, ResponseContext, StartLine,
 };
 use crosswire_model::{
     ConnectionInfo, Diff, ExchangeState, Marker, MarkerKind, Message, ScopeState, Timing,
     TunnelReason,
 };
 use crosswire_scope::{Input, PairVerdict, Scheme};
-use std::pin::Pin;
 use std::sync::PoisonError;
-use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use crate::capture::{CaptureBuf, CaptureResult, Reservation};
+use crate::buffer::{self, BufferOutcome, BufferedBody, Framing, Purpose, Side, Want};
+use crate::capture::{CaptureBuf, CaptureResult};
 use crate::generated::{
     fill, generated, BAD_GATEWAY_CONNECT, BAD_GATEWAY_TLS, BAD_REQUEST_PARSE, GATEWAY_TIMEOUT,
     REFUSED_DESTINATION,
 };
-use crate::handler::HeldRequest;
+use crate::handler::{ExchangeTag, HeldRequest, HeldResponse};
 use crate::listener::{self, ConnCtx, Shared};
 use crate::pump::{Clock, Probe, Pump, PumpEnd, PumpFail};
-use crate::record::RecordCtx;
+use crate::record::{reparse, RecordCtx};
 use crate::rewrite::{rewrite_request_head, Mode};
 use crate::{front, mitm, tunnel, Decision, ProxyError};
 
 /// Most interim (1xx) responses forwarded before the final one.
 const MAX_INTERIM: usize = 16;
+/// Most bytes read from the client while a hold is pending, watching for it
+/// to leave (pipelined requests or the rest of an unbuffered body).
+const HOLD_WATCH: usize = 64 * 1024;
 /// How long closing a side may take.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
@@ -87,6 +89,9 @@ pub(crate) struct ExchangeDraft {
     pub(crate) diffs: Vec<Diff>,
     pub(crate) req_body: CaptureResult,
     pub(crate) resp_head: Option<RawMessage>,
+    /// The edits from the response as read from upstream (`resp_head`,
+    /// the canonical bytes) to what the client received.
+    pub(crate) resp_diffs: Vec<Diff>,
     /// Interim (1xx) heads forwarded before the final response.
     pub(crate) interim: Vec<Bytes>,
     pub(crate) resp_body: CaptureResult,
@@ -161,6 +166,26 @@ enum HeadOutcome {
     BodyFailed(PumpFail),
     /// The handler dropped the request body.
     Dropped,
+}
+
+/// How a response hold ended ([`Relay::hold_response`]).
+enum RespHold {
+    /// Nothing was sent or buffered: relay the response as if unheld.
+    Stream,
+    /// The whole response reached the client (forwarded from the buffer,
+    /// edited, or spilled past the hold limit); its body ended as `end`.
+    /// `diffs` take the upstream bytes to what the client got; `close`
+    /// when an edit changed the framing headers.
+    Sent {
+        end: PumpEnd,
+        diffs: Vec<Diff>,
+        close: bool,
+    },
+    /// Dropped, or the client left: record an `Error` exchange and close.
+    Abort,
+    /// Reading the body or writing the client failed: as `Abort`, with a
+    /// marker for an upstream failure.
+    Failed(PumpFail),
 }
 
 /// The result of [`send_request`].
@@ -322,7 +347,7 @@ impl Relay {
             }
         };
         let started = self.req_pump.first_byte().unwrap_or_else(Instant::now);
-        let deadline = started + limits.total;
+        let mut deadline = started + limits.total;
         let StartLine::Request { method, target, .. } = *head.head().start() else {
             return Err(ProxyError::Protocol("not a request".into()));
         };
@@ -358,82 +383,135 @@ impl Relay {
         // unchanged.
         let conn_info = self.client_info();
         let hold = handler.holds(&head, &conn_info, scope_state);
+        // Ties this request to its response for the response hooks.
+        let tag = ExchangeTag::next();
 
-        // Buffer the body when it fits under the hold limit so it can be
-        // edited while intercepting, unless the client is waiting for a
-        // 100-continue (buffering before forwarding the head would deadlock
-        // such a client). A larger or streamed body is forwarded unedited.
-        // A held body is kept in two copies, each bounded by `intercept_hold`
-        // and charged to the budget: the capture (recorded) and `collect`
-        // (written upstream on forward, its bytes reserved via `hold_res`).
+        // A held body is buffered (`crate::buffer`) when it fits under the
+        // hold limit, so it can be edited while held; a larger, chunked or
+        // 100-continue body (buffering that would deadlock the client) is
+        // forwarded unedited. A held body is kept in two copies, each bounded
+        // by `intercept_hold` and charged to the budget: the capture
+        // (recorded) and the buffered copy (written upstream on forward, its
+        // bytes reserved for as long as `held_body` lives).
         let hold_limit = limits.intercept_hold.min(limits.capture_cap);
-        let expects_continue = request_expects_continue(&head);
         let mut req_cap = CaptureBuf::new(limits.capture_cap, &shared.budget);
-        let mut prebuffered: Option<Bytes> = None;
-        let mut hold_res: Option<Reservation> = None;
+        let mut held_body: Option<BufferedBody> = None;
         let mut body_done = false;
-        let mut editable = hold
-            && match cl {
-                Some(0) => true,
-                Some(n) => !expects_continue && n <= hold_limit,
-                None => false,
+        let mut editable = false;
+        if hold {
+            self.req_pump.set_limits(Some(limits.idle), Some(deadline));
+            let want = Want {
+                side: Side::Request,
+                purpose: Purpose::Hold,
+                limit: hold_limit,
+                budget: &shared.budget,
             };
-        if editable && !bodiless {
-            let n = cl.expect("an editable non-bodiless request has a content length");
-            hold_res = shared.budget.try_reserve(n);
-            if hold_res.is_some() {
-                self.req_pump.set_limits(Some(limits.idle), Some(deadline));
-                let mut collect = Collect::default();
-                match self
-                    .req_pump
-                    .body(
-                        client,
-                        &mut self.req_parser,
-                        &mut collect,
-                        &mut req_cap,
-                        |_| Decision::Forward,
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        prebuffered = Some(Bytes::from(collect.bytes));
+            // A request is buffered only under a Content-Length within the
+            // limit, which never spills, so nothing is written to the sink.
+            let outcome = buffer::buffer_body(
+                &mut self.req_pump,
+                client,
+                &mut self.req_parser,
+                &mut req_cap,
+                &head,
+                &want,
+                (&mut tokio::io::sink(), None),
+            )
+            .await;
+            match outcome {
+                Ok(BufferOutcome::Complete(body)) => {
+                    editable = true;
+                    if body.framing != Framing::None {
                         body_done = true;
-                    }
-                    Err(PumpFail::Parse(e)) => {
-                        req_cap.cut();
-                        self.parse_marker(&e);
-                        let body = fill(BAD_REQUEST_PARSE, &[("code", &e.to_string())]);
-                        let req = Req {
-                            rewritten: head.bytes().clone(),
-                            head,
-                            diffs: Vec::new(),
-                            started,
-                            scope_state,
-                        };
-                        let draft = self.draft(req, req_cap, self.client_info(), Timing::default());
-                        return Ok(self.respond(client, draft, 400, "Bad Request", &body).await);
-                    }
-                    Err(fail) => {
-                        tracing::debug!(peer = %self.peer, error = ?fail, "client left mid-request-body while holding");
-                        return Ok(Next::Close { linger: false });
+                        held_body = Some(body);
                     }
                 }
-            } else {
-                // The budget refused the hold copy: forward it as a stream.
-                editable = false;
+                Ok(BufferOutcome::NotBuffered(_)) => {}
+                Ok(BufferOutcome::Spilled { .. }) => {
+                    debug_assert!(false, "a request body never spills");
+                    return Ok(Next::Close { linger: false });
+                }
+                Err(PumpFail::Parse(e)) => {
+                    req_cap.cut();
+                    self.parse_marker(&e);
+                    let body = fill(BAD_REQUEST_PARSE, &[("code", &e.to_string())]);
+                    let req = Req {
+                        rewritten: head.bytes().clone(),
+                        head,
+                        diffs: Vec::new(),
+                        started,
+                        scope_state,
+                    };
+                    let draft = self.draft(req, req_cap, self.client_info(), Timing::default());
+                    return Ok(self.respond(client, draft, 400, "Bad Request", &body).await);
+                }
+                Err(fail) => {
+                    tracing::debug!(peer = %self.peer, error = ?fail, "client left mid-request-body while holding");
+                    return Ok(Next::Close { linger: false });
+                }
             }
         }
+        let mut prebuffered: Option<Bytes> = held_body.as_ref().map(|b| b.wire.clone());
 
-        // Ask the handler (intercept) what to do with the request.
-        let decision = handler
-            .on_request(HeldRequest {
-                head: &head,
-                body: prebuffered.as_ref(),
-                conn: &conn_info,
+        // A held request is rewritten before the hold, so the operator sees
+        // and edits what goes upstream (ADR-0008 D2): origin-form, without
+        // the proxy's own headers. Unheld, the rewrite stays at forward.
+        let upstream_form = hold.then(|| {
+            let (bytes, diffs) = rewrite_request_head(&head, &mode);
+            let shown = if diffs.is_empty() {
+                head.clone()
+            } else {
+                reparse(&limits.parse, &bytes).unwrap_or_else(|| head.clone())
+            };
+            (bytes, diffs, shown)
+        });
+
+        // Ask the handler (intercept) what to do with the request. While a
+        // hold is pending the client is watched: one that leaves withdraws
+        // the hold, and the time held does not count against `total`.
+        let request = HeldRequest {
+            head: upstream_form.as_ref().map_or(&head, |(_, _, shown)| shown),
+            body: prebuffered.as_ref(),
+            conn: &conn_info,
+            scope_state,
+            editable,
+            tag,
+            tls: self.dest.tls,
+            port: self.dest.port,
+        };
+        let decision = if hold {
+            let held_at = Instant::now();
+            let decision = tokio::select! {
+                biased;
+                d = handler.on_request(request) => Some(d),
+                () = self.req_pump.watch_close(client, HOLD_WATCH) => None,
+            };
+            deadline += held_at.elapsed();
+            decision
+        } else {
+            Some(handler.on_request(request).await)
+        };
+        let (pre_rewritten, pre_diffs) = match upstream_form {
+            Some((bytes, diffs, _)) => (Some(bytes), diffs),
+            None => (None, Vec::new()),
+        };
+        let Some(decision) = decision else {
+            tracing::debug!(peer = %self.peer, "client left while its request was held");
+            if !body_done && !bodiless {
+                req_cap.cut();
+            }
+            let req = Req {
+                rewritten: pre_rewritten.unwrap_or_else(|| head.bytes().clone()),
+                head,
+                diffs: pre_diffs,
+                started,
                 scope_state,
-                editable,
-            })
-            .await;
+            };
+            let mut draft = self.draft(req, req_cap, self.client_info(), Timing::default());
+            draft.state = ExchangeState::Error;
+            self.submit(draft);
+            return Ok(Next::Close { linger: false });
+        };
 
         let (rewritten, diffs) = match decision {
             Decision::Drop => return Ok(Next::Close { linger: false }),
@@ -458,20 +536,26 @@ impl Relay {
                     .respond(client, draft, 504, "Gateway Timeout", &body)
                     .await);
             }
-            Decision::Forward => rewrite_request_head(&head, &mode),
+            Decision::Forward => match pre_rewritten {
+                Some(bytes) => (bytes, pre_diffs),
+                None => rewrite_request_head(&head, &mode),
+            },
             Decision::Modify {
                 head: new_head,
                 body: new_body,
                 changes,
             } => {
                 // The operator's bytes go upstream as given and are recorded
-                // as the canonical request; the automatic rewrite is dropped.
-                let diffs = changes.iter().map(Diff::from).collect();
+                // as the canonical request. They edited the rewritten head,
+                // so its diffs come first, then the edit's.
+                let mut diffs = pre_diffs;
+                diffs.extend(changes.iter().map(Diff::from));
                 req_cap = CaptureBuf::new(limits.capture_cap, &shared.budget);
                 if let Some(b) = &new_body {
                     req_cap.push(b);
                 }
-                let _ = hold_res.take();
+                // The held copy is replaced: release its budget now.
+                drop(held_body.take());
                 prebuffered = new_body;
                 body_done = true;
                 (new_head, diffs)
@@ -593,9 +677,6 @@ impl Relay {
         }
 
         // Response head.
-        if handler.on_response_head(&resp_head, &req.head) == Decision::Drop {
-            return Ok(Next::Close { linger: false });
-        }
         let status = resp_head.head().status_code(resp_head.bytes());
         self.resp_pump.set_limits(Some(limits.idle), Some(deadline));
         if status.is_none() {
@@ -620,51 +701,94 @@ impl Relay {
                 )
                 .await);
         }
-        if let Err(e) = self.resp_pump.send(client, resp_head.bytes()).await {
-            tracing::debug!(peer = %self.peer, error = ?e, "client gone before the response head");
-            let mut draft = self.draft(req, req_cap, info, timing);
-            draft.resp_head = Some(resp_head);
-            draft.interim = interim;
-            draft.state = ExchangeState::Error;
-            self.submit(draft);
-            return Ok(Next::Close { linger: false });
-        }
         // A 101, or a 2xx answer to a CONNECT sent inside a tunnel: no HTTP
         // follows on this connection pair.
-        if status == Some(101)
-            || matches!(resolved(resp_head.head().framing()), BodyFraming::Upgrade)
-        {
-            let reason = if status == Some(101) {
-                TunnelReason::Ws
-            } else {
-                TunnelReason::Undelimitable
-            };
-            let mut draft = self.draft(req, req_cap, info.clone(), timing);
-            draft.resp_head = Some(resp_head);
-            draft.interim = interim;
-            self.submit(draft);
-            return Ok(self
-                .hand_to_tunnel(client, Bytes::new(), reason, info)
-                .await);
-        }
+        let upgrade = status == Some(101)
+            || matches!(resolved(resp_head.head().framing()), BodyFraming::Upgrade);
 
-        // Response body.
+        // A handler that holds the response decides before any of it is
+        // forwarded; its body is buffered first when it fits (ADR-0008).
         let mut resp_cap = CaptureBuf::new(limits.capture_cap, &shared.budget);
-        let up = self.upstream.as_mut().expect("connected above");
-        let end = self
-            .resp_pump
-            .body(
-                &mut *up.io,
-                &mut self.resp_parser,
-                client,
-                &mut resp_cap,
-                |_| Decision::Forward,
-            )
-            .await;
+        let mut resp_diffs = Vec::new();
+        let mut close_client = false;
+        let mut relayed: Option<PumpEnd> = None;
+        if !upgrade && handler.holds_response(tag, &resp_head, &req.head, scope_state) {
+            let held = self
+                .hold_response(
+                    client,
+                    (&resp_head, &req.head, resp_ctx),
+                    (tag, scope_state),
+                    &info,
+                    &mut resp_cap,
+                    &mut deadline,
+                )
+                .await;
+            match held {
+                RespHold::Stream => {}
+                RespHold::Sent { end, diffs, close } => {
+                    relayed = Some(end);
+                    resp_diffs = diffs;
+                    close_client = close;
+                }
+                RespHold::Abort | RespHold::Failed(_) => {
+                    if let RespHold::Failed(fail) = &held {
+                        self.response_body_failed(fail);
+                    }
+                    resp_cap.cut();
+                    let mut draft = self.draft(req, req_cap, info, timing);
+                    draft.resp_head = Some(resp_head);
+                    draft.interim = interim;
+                    draft.resp_body = resp_cap.finish();
+                    draft.state = ExchangeState::Error;
+                    self.submit(draft);
+                    return Ok(Next::Close { linger: false });
+                }
+            }
+        }
+        let end = if let Some(end) = relayed {
+            Ok(end)
+        } else {
+            if let Err(e) = self.resp_pump.send(client, resp_head.bytes()).await {
+                tracing::debug!(peer = %self.peer, error = ?e, "client gone before the response head");
+                let mut draft = self.draft(req, req_cap, info, timing);
+                draft.resp_head = Some(resp_head);
+                draft.interim = interim;
+                draft.state = ExchangeState::Error;
+                self.submit(draft);
+                return Ok(Next::Close { linger: false });
+            }
+            if upgrade {
+                let reason = if status == Some(101) {
+                    TunnelReason::Ws
+                } else {
+                    TunnelReason::Undelimitable
+                };
+                let mut draft = self.draft(req, req_cap, info.clone(), timing);
+                draft.resp_head = Some(resp_head);
+                draft.interim = interim;
+                self.submit(draft);
+                return Ok(self
+                    .hand_to_tunnel(client, Bytes::new(), reason, info)
+                    .await);
+            }
+
+            // Response body.
+            let up = self.upstream.as_mut().expect("connected above");
+            self.resp_pump
+                .body(
+                    &mut *up.io,
+                    &mut self.resp_parser,
+                    client,
+                    &mut resp_cap,
+                    |_| Decision::Forward,
+                )
+                .await
+        };
         let resp_body_diags = self.resp_parser.body_diagnostics().to_vec();
         let close_resp = closes_connection(&req.head, &resp_head);
         let mut draft = self.draft(req, req_cap, info.clone(), timing);
         draft.resp_head = Some(resp_head);
+        draft.resp_diffs = resp_diffs;
         draft.interim = interim;
         draft.body_diagnostics.1 = resp_body_diags;
         let end = match end {
@@ -687,7 +811,10 @@ impl Relay {
         };
         draft.resp_body = resp_cap.finish();
 
-        let close = close_resp || end == PumpEnd::Eof || !body_done;
+        // A response edit that changed its framing closes the client: the
+        // proxy never frames the next exchange on a stream it may have
+        // desynchronised.
+        let close = close_resp || end == PumpEnd::Eof || !body_done || close_client;
         // Bytes after a complete response belong to no exchange; the
         // connection cannot be trusted to frame the next one.
         let stray = !self.resp_pump.pending().is_empty();
@@ -716,6 +843,170 @@ impl Relay {
         })
     }
 
+    /// Holds the response for the handler, after
+    /// [`holds_response`](crate::Handler::holds_response) said so and before
+    /// any of it reaches the client.
+    ///
+    /// The body is buffered first when it fits under the hold limit
+    /// (`crate::buffer`; the payload is shown de-chunked); a larger
+    /// `Content-Length` body is held head-only, with the upstream left
+    /// unread (backpressure) until the decision; a chunked or until-close
+    /// body that passes the limit has already gone to the client unmodified
+    /// (spill), so there is nothing left to hold. While held, the client is
+    /// watched for leaving, and the time held is added to `deadline`.
+    ///
+    /// `Forward` sends the original wire bytes. `Modify` (editable only;
+    /// otherwise it forwards) sends the edited head and frames the body by
+    /// it: one chunk plus the original trailers when it is still chunked,
+    /// else the bytes as given. The upstream bytes stay the canonical
+    /// response, and the edit is recorded as `intercept-edit` diffs against
+    /// them (the head, then the wire body).
+    async fn hold_response(
+        &mut self,
+        client: &mut dyn Conn,
+        (resp_head, req_head, resp_ctx): (&RawMessage, &RawMessage, ResponseContext),
+        (tag, scope_state): (ExchangeTag, ScopeState),
+        info: &ConnectionInfo,
+        resp_cap: &mut CaptureBuf,
+        deadline: &mut Instant,
+    ) -> RespHold {
+        let shared = Arc::clone(&self.shared);
+        let limits = &shared.cfg.limits;
+        let handler = &*shared.deps.handler;
+        let want = Want {
+            side: Side::Response,
+            purpose: Purpose::Hold,
+            limit: limits.intercept_hold.min(limits.capture_cap),
+            budget: &shared.budget,
+        };
+        let up = self.upstream.as_mut().expect("connected above");
+        let outcome = buffer::buffer_body(
+            &mut self.resp_pump,
+            &mut *up.io,
+            &mut self.resp_parser,
+            resp_cap,
+            resp_head,
+            &want,
+            (&mut *client, Some(resp_head.bytes().as_ref())),
+        )
+        .await;
+        let body = match outcome {
+            Ok(BufferOutcome::Complete(body)) => Some(body),
+            Ok(BufferOutcome::NotBuffered(_)) => None,
+            Ok(BufferOutcome::Spilled { end, .. }) => {
+                return RespHold::Sent {
+                    end,
+                    diffs: Vec::new(),
+                    close: false,
+                }
+            }
+            Err(fail) => {
+                if let PumpFail::Parse(e) = &fail {
+                    self.marker(
+                        MarkerKind::Error,
+                        format!(
+                            "unparsable held response body from {}:{}: {}",
+                            self.dest.host,
+                            self.dest.port,
+                            crate::generated::cap(&e.to_string())
+                        ),
+                    );
+                }
+                return RespHold::Failed(fail);
+            }
+        };
+
+        let held_at = Instant::now();
+        let decision = {
+            let held = HeldResponse {
+                head: resp_head,
+                req_head,
+                body: body.as_ref().map(|b| &b.decoded),
+                conn: info,
+                tls: self.dest.tls,
+                port: self.dest.port,
+                tag,
+                scope_state,
+                editable: body.is_some(),
+            };
+            tokio::select! {
+                biased;
+                d = handler.on_response(held) => Some(d),
+                () = self.req_pump.watch_close(client, HOLD_WATCH) => None,
+            }
+        };
+        *deadline += held_at.elapsed();
+        self.resp_pump
+            .set_limits(Some(limits.idle), Some(*deadline));
+        let Some(decision) = decision else {
+            tracing::debug!(peer = %self.peer, "client left while its response was held");
+            return RespHold::Abort;
+        };
+        let Some(body) = body else {
+            return match decision {
+                Decision::Drop => RespHold::Abort,
+                _ => RespHold::Stream,
+            };
+        };
+        let end = if body.framing == Framing::UntilClose {
+            PumpEnd::Eof
+        } else {
+            PumpEnd::Done
+        };
+        let (head_out, body_out, diffs, close) = match decision {
+            Decision::Drop => return RespHold::Abort,
+            Decision::Modify {
+                head: new_head,
+                body: new_body,
+                ..
+            } => {
+                let edited = parse_response_head(&limits.parse, resp_ctx, &new_head);
+                let chunked = edited
+                    .as_ref()
+                    .is_some_and(|h| matches!(resolved(h.head().framing()), BodyFraming::Chunked));
+                let new_body = new_body.unwrap_or_default();
+                let body_out = if chunked {
+                    one_chunk(&new_body, &body.trailers)
+                } else {
+                    new_body
+                };
+                // The bytes go out as given, so the client is closed after
+                // them when the edit changed the framing headers or its body
+                // does not fit the edited head's own framing: either way
+                // the client's next response would start mid-stream.
+                let close = edited.as_ref().is_none_or(|h| {
+                    framing_fields(h) != framing_fields(resp_head)
+                        || !frames_exactly(h, body_out.len())
+                });
+                let mut diffs = Vec::new();
+                if new_head != resp_head.bytes() {
+                    diffs.push(edit_diff(resp_head.bytes().clone(), new_head.clone()));
+                }
+                if body_out != body.wire {
+                    diffs.push(edit_diff(body.wire.clone(), body_out.clone()));
+                }
+                (new_head, body_out, diffs, close)
+            }
+            _ => (
+                resp_head.bytes().clone(),
+                body.wire.clone(),
+                Vec::new(),
+                false,
+            ),
+        };
+        if let Err(fail) = self.resp_pump.send(client, &head_out).await {
+            return RespHold::Failed(fail);
+        }
+        if !body_out.is_empty() {
+            if let Err(fail) = self.resp_pump.send(client, &body_out).await {
+                return RespHold::Failed(fail);
+            }
+        }
+        // The buffered copy (and its budget) lives until it has been sent.
+        drop(body);
+        RespHold::Sent { end, diffs, close }
+    }
+
     /// A draft of the exchange so far: the request with its body capture
     /// and body diagnostics, no response, state `Received`, total time
     /// up to now.
@@ -733,6 +1024,7 @@ impl Relay {
             diffs: req.diffs,
             req_body: req_cap.finish(),
             resp_head: None,
+            resp_diffs: Vec::new(),
             interim: Vec::new(),
             resp_body: CaptureResult::empty(),
             timing,
@@ -1142,6 +1434,77 @@ impl Relay {
     }
 }
 
+/// Parses `bytes` as a response head answering `ctx`.
+fn parse_response_head(
+    cfg: &ParserConfig,
+    ctx: ResponseContext,
+    bytes: &[u8],
+) -> Option<RawMessage> {
+    match Parser::response(cfg, ctx).feed(bytes).ok()?.event {
+        Progress::Head(m) => Some(m),
+        _ => None,
+    }
+}
+
+/// `data` as one chunk, then the terminating chunk, `trailers` (field
+/// lines, byte-exact) and the final empty line.
+fn one_chunk(data: &[u8], trailers: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(data.len() + trailers.len() + 32);
+    BodyEncoder::chunked().chunk(data, None, &mut out);
+    out.extend_from_slice(b"0\r\n");
+    out.extend_from_slice(trailers);
+    out.extend_from_slice(b"\r\n");
+    out.freeze()
+}
+
+/// Whether `head` delimits a body of exactly `len` bytes on a kept-alive
+/// connection: no body and `len` 0, or a `Content-Length` of `len`. A
+/// chunked head always does (the body is sent as one chunk for it); an
+/// until-close, upgrade or still-ambiguous head never does.
+fn frames_exactly(head: &RawMessage, len: usize) -> bool {
+    match head.head().framing() {
+        BodyFraming::None => len == 0,
+        BodyFraming::ContentLength(n) => u64::try_from(len).is_ok_and(|l| l == *n),
+        BodyFraming::Chunked => true,
+        _ => false,
+    }
+}
+
+/// The framing header lines of a head, in order: each `Content-Length`,
+/// `Transfer-Encoding` and `Connection` as (lowercased name, trimmed value).
+fn framing_fields(msg: &RawMessage) -> Vec<(Vec<u8>, &[u8])> {
+    let buf = msg.bytes();
+    msg.head()
+        .headers()
+        .iter()
+        .filter_map(|h| {
+            let name = trim(buf.get(h.name().range())?);
+            let framing = [&b"content-length"[..], b"transfer-encoding", b"connection"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n));
+            framing.then(|| {
+                (
+                    name.to_ascii_lowercase(),
+                    trim(buf.get(h.value().range()).unwrap_or_default()),
+                )
+            })
+        })
+        .collect()
+}
+
+/// An operator's whole-part replacement, as a response diff: `before` (the
+/// upstream bytes) becomes `after` (what the client got).
+fn edit_diff(before: Bytes, after: Bytes) -> Diff {
+    let len = u32::try_from(after.len()).unwrap_or(u32::MAX);
+    Diff::new(
+        ChangeOp::Replace,
+        Span::new(0, len),
+        before,
+        after,
+        ChangeReason::InterceptEdit,
+    )
+}
+
 /// `"{what}"` for the idle clock, `"total"` for the deadline.
 fn phase(what: &'static str, clock: Clock) -> &'static str {
     match clock {
@@ -1440,19 +1803,6 @@ fn resolved(f: &BodyFraming) -> &BodyFraming {
     }
 }
 
-/// Whether the request asks the upstream for a `100 Continue` before the
-/// body: buffering such a body before forwarding the head would deadlock.
-fn request_expects_continue(head: &RawMessage) -> bool {
-    let buf = head.bytes();
-    head.head()
-        .header(buf, "Expect")
-        .and_then(|s| buf.get(s.range()))
-        .is_some_and(|v| {
-            v.split(|&b| b == b',')
-                .any(|t| trim(t).eq_ignore_ascii_case(b"100-continue"))
-        })
-}
-
 /// Splits an authority into host and port, honouring a bracketed IPv6
 /// literal; `default` when no port is present or it does not parse.
 fn split_host_port(authority: &str, default: u16) -> (&str, u16) {
@@ -1483,30 +1833,6 @@ fn target_path(target: &str) -> &str {
         return after.find('/').map_or("/", |i| &after[i..]);
     }
     "/"
-}
-
-/// An in-memory [`AsyncWrite`] that appends everything written, used to
-/// buffer a held request body before it is forwarded.
-#[derive(Default)]
-struct Collect {
-    bytes: Vec<u8>,
-}
-
-impl AsyncWrite for Collect {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        self.bytes.extend_from_slice(buf);
-        Poll::Ready(Ok(buf.len()))
-    }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
 }
 
 /// How many complete request heads `bytes` holds (requests read ahead of

@@ -1,5 +1,6 @@
 //! HTTP/1.1 MITM proxy engine for Crosswire.
 
+mod buffer;
 mod capture;
 mod config;
 mod counters;
@@ -20,14 +21,18 @@ mod rewrite;
 mod sni;
 mod tunnel;
 
+#[doc(hidden)]
+pub use buffer::test_support as buffer_test_support;
 pub use capture::Budget;
 pub use config::{ProxyAuth, ProxyConfig};
 pub use counters::Counters;
 pub use error::ProxyError;
-pub use handler::{BoxFuture, Decision, Handler, HeldRequest, NoopHandler};
+pub use handler::{
+    BoxFuture, Decision, ExchangeTag, Handler, HeldRequest, HeldResponse, NoopHandler,
+};
 pub use intercept::{
-    EditedBytes, HeldBytes, HeldSummary, Intercept, InterceptError, InterceptRules, OnTimeout,
-    Overflow,
+    EditedBytes, HeldBytes, HeldKind, HeldSummary, Intercept, InterceptError, InterceptRules,
+    OnTimeout, Overflow, ResponseOnTimeout,
 };
 pub use limits::{ProxyLimits, ProxyLimitsBuilder};
 #[doc(hidden)]

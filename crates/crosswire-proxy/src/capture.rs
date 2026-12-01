@@ -54,9 +54,10 @@ impl Budget {
         })
     }
 
-    /// Bytes currently reserved.
-    #[cfg(test)]
-    pub(crate) fn used(&self) -> u64 {
+    /// Bytes currently reserved (for tests and diagnostics).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
     }
 }
@@ -70,7 +71,7 @@ pub(crate) struct Reservation {
 
 impl Reservation {
     /// Bytes held.
-    fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         self.n
     }
 

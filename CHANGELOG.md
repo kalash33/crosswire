@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Response intercept. Intercept can now hold a response before it reaches the
+  browser, edit its head and body, and forward or drop it. Tick **Intercept
+  response** on a held request (Alt+R) to hold just that request's response, or
+  turn on **Hold responses** in the Intercept rules to hold every response that
+  is not skipped. Image, font, audio, video, CSS and JavaScript responses are
+  skipped by default, and the list is editable. The new **On response timeout**
+  setting chooses between forwarding and dropping a response that is held too
+  long.
+- Held responses appear in the Intercept queue with a `RESP` badge and their
+  status code. The editor warns when a response has a `Content-Encoding` (edits
+  apply to the encoded bytes) or is chunked (an edited body is sent as one
+  chunk).
+- The intercept API reports each held entry's `kind`, `status`,
+  `content_encoding`, `tls` and `port`, and takes `intercept_response` on
+  forward. The new rule fields (`skip_mime_types`, `hold_responses`,
+  `response_on_timeout`) are optional, so existing clients keep working.
+
+### Changed
+
+- Intercept rules are now saved with the project and survive a restart. Whether
+  intercept is on is still not saved: it always starts off.
+- A held request is now shown as it will be sent upstream: an origin-form
+  target, without the proxy's own `Proxy-Authorization` and `Proxy-Connection`
+  headers. Edits apply to that form.
+- A held request or response whose browser connection closes now leaves the
+  queue at once and is recorded as an error, instead of waiting for the hold
+  timeout. Time spent held no longer counts towards the exchange's total time
+  limit.
+- An edited response whose body no longer matches its head's framing (or whose
+  edit changes `Content-Length`, `Transfer-Encoding` or `Connection`) is sent as
+  given, and the browser connection is closed after it.
+
+### Fixed
+
+- Send to Repeater from a held HTTPS request now opens the tab with TLS on and
+  the upstream's real port, instead of port 80 with TLS off.
+
 ## [0.1.2](https://github.com/kalash33/crosswire/compare/v0.1.1...v0.1.2) - 2026-11-23
 
 ### Changed

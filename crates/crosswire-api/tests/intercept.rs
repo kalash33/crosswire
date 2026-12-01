@@ -262,3 +262,282 @@ async fn hold_then_drop_closes_client() {
         "nothing reached the upstream"
     );
 }
+
+/// An upstream response with a `Content-Encoding`, so a held response
+/// reports it.
+const OK_ENCODED: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Encoding: identity\r\nConnection: close\r\n\r\nok";
+
+/// Polls `GET /intercept` until an entry of `kind` is held, and returns it.
+async fn wait_held_kind(app: &TestApp, cookie: &str, kind: &str) -> serde_json::Value {
+    let read = [("Cookie", cookie), ("Sec-Fetch-Site", "same-origin")];
+    for _ in 0..200 {
+        let v = app.get("/api/v1/intercept", &read).await.json();
+        if let Some(e) = v["held"]
+            .as_array()
+            .and_then(|a| a.iter().find(|e| e["kind"] == kind))
+        {
+            return e.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no {kind} was held in time");
+}
+
+/// Enables intercept, holds a request, and forwards it asking for its
+/// response to be held. Returns the held request DTO, the held response DTO
+/// and the client connection.
+async fn hold_a_response(
+    app: &TestApp,
+    cookie: &str,
+    upstream: &Upstream,
+    proxy: SocketAddr,
+) -> (serde_json::Value, serde_json::Value, TcpStream) {
+    let enable = app
+        .send(
+            "PUT",
+            "/api/v1/intercept/enabled",
+            &admin(cookie),
+            Some(b"{\"enabled\":true}"),
+        )
+        .await;
+    assert_eq!(enable.status, 200);
+    let client = send_via_proxy(proxy, upstream.port, "/resp").await;
+    let req = wait_held_kind(app, cookie, "request").await;
+    let id = req["id"].as_str().unwrap();
+    let fwd = app
+        .send(
+            "POST",
+            &format!("/api/v1/intercept/held/{id}/forward"),
+            &admin(cookie),
+            Some(b"{\"intercept_response\":true}"),
+        )
+        .await;
+    assert_eq!(fwd.status, 200, "{}", fwd.body_string());
+    let resp = wait_held_kind(app, cookie, "response").await;
+    (req, resp, client)
+}
+
+#[tokio::test]
+async fn held_response_dto_fields() {
+    let upstream = spawn_upstream(OK_ENCODED.to_vec()).await;
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let (proxy, _shutdown) = start_proxy(&app, &upstream).await;
+
+    let (req, resp, mut client) = hold_a_response(&app, &cookie, &upstream, proxy).await;
+
+    // The held request: kind, destination, no status or encoding.
+    assert_eq!(req["kind"], "request", "{req}");
+    assert_eq!(req["tls"], false, "{req}");
+    assert_eq!(req["port"], u64::from(upstream.port), "{req}");
+    assert_eq!(req["method"], "GET");
+    assert!(
+        req.get("status").is_none(),
+        "a request has no status: {req}"
+    );
+    assert!(
+        req.get("content_encoding").is_none(),
+        "a request has no content_encoding: {req}"
+    );
+
+    // The held response: kind, status, encoding, the same destination.
+    assert_eq!(resp["kind"], "response", "{resp}");
+    assert_eq!(resp["status"], 200, "{resp}");
+    assert_eq!(resp["content_encoding"], "identity", "{resp}");
+    assert_eq!(resp["tls"], false, "{resp}");
+    assert_eq!(resp["port"], u64::from(upstream.port), "{resp}");
+    assert_eq!(resp["path"], "/resp", "{resp}");
+    assert_eq!(resp["size"], 2, "{resp}");
+    assert_eq!(resp["editable"], true, "{resp}");
+
+    // Its head is served by the held-bytes route.
+    let id = resp["id"].as_str().unwrap();
+    let read = [
+        ("Cookie", cookie.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let head = app
+        .get(&format!("/api/v1/intercept/held/{id}/head"), &read)
+        .await;
+    assert_eq!(head.status, 200);
+    assert!(head.body_string().starts_with("HTTP/1.1 200 OK\r\n"));
+
+    // Forwarding it unchanged delivers the upstream response.
+    let fwd = app
+        .send(
+            "POST",
+            &format!("/api/v1/intercept/held/{id}/forward"),
+            &admin(&cookie),
+            Some(b"{}"),
+        )
+        .await;
+    assert_eq!(fwd.status, 200, "{}", fwd.body_string());
+    let got = read_to_close(&mut client).await;
+    assert!(
+        got.ends_with(b"\r\n\r\nok"),
+        "{}",
+        String::from_utf8_lossy(&got)
+    );
+}
+
+#[tokio::test]
+async fn forward_intercept_response_on_response_is_400() {
+    let upstream = spawn_upstream(OK_CLOSE.to_vec()).await;
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let (proxy, _shutdown) = start_proxy(&app, &upstream).await;
+
+    let (_req, resp, mut client) = hold_a_response(&app, &cookie, &upstream, proxy).await;
+    let id = resp["id"].as_str().unwrap();
+
+    let bad = app
+        .send(
+            "POST",
+            &format!("/api/v1/intercept/held/{id}/forward"),
+            &admin(&cookie),
+            Some(b"{\"intercept_response\":true}"),
+        )
+        .await;
+    assert_eq!(bad.status, 400, "{}", bad.body_string());
+    assert_eq!(bad.json()["error"]["code"], "not_a_request");
+
+    // The response is still held; `false` is accepted and forwards it.
+    let ok = app
+        .send(
+            "POST",
+            &format!("/api/v1/intercept/held/{id}/forward"),
+            &admin(&cookie),
+            Some(b"{\"intercept_response\":false}"),
+        )
+        .await;
+    assert_eq!(ok.status, 200, "{}", ok.body_string());
+    let got = read_to_close(&mut client).await;
+    assert!(String::from_utf8_lossy(&got).contains("200 OK"));
+}
+
+#[tokio::test]
+async fn rules_dto_defaults_for_old_clients() {
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let read = [
+        ("Cookie", cookie.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+
+    // The defaults are reported in full.
+    let v = app.get("/api/v1/intercept", &read).await.json();
+    let rules = &v["rules"];
+    assert_eq!(rules["hold_responses"], false, "{rules}");
+    assert_eq!(rules["response_on_timeout"], "forward", "{rules}");
+    let defaults = rules["skip_mime_types"].clone();
+    assert!(
+        defaults
+            .as_array()
+            .is_some_and(|a| a.iter().any(|m| m == "image/")),
+        "{rules}"
+    );
+
+    // A 0.1.x body (no response fields) is accepted; the response fields
+    // take their defaults.
+    let old = app
+        .send(
+            "PUT",
+            "/api/v1/intercept/rules",
+            &admin(&cookie),
+            Some(
+                b"{\"skip_extensions\":[\"png\"],\"skip_out_of_scope\":false,\
+                  \"overflow\":\"forward-oldest\",\"on_timeout\":\"respond-504\"}",
+            ),
+        )
+        .await;
+    assert_eq!(old.status, 200, "{}", old.body_string());
+    let v = app.get("/api/v1/intercept", &read).await.json();
+    let rules = &v["rules"];
+    assert_eq!(rules["skip_extensions"], serde_json::json!(["png"]));
+    assert_eq!(rules["skip_out_of_scope"], false);
+    assert_eq!(rules["overflow"], "forward-oldest");
+    assert_eq!(rules["on_timeout"], "respond-504");
+    assert_eq!(rules["hold_responses"], false);
+    assert_eq!(rules["response_on_timeout"], "forward");
+    assert_eq!(rules["skip_mime_types"], defaults);
+
+    // An unknown response_on_timeout spelling is refused like the others.
+    let bad = app
+        .send(
+            "PUT",
+            "/api/v1/intercept/rules",
+            &admin(&cookie),
+            Some(
+                b"{\"skip_extensions\":[],\"skip_out_of_scope\":true,\
+                  \"overflow\":\"forward-newest\",\"on_timeout\":\"forward\",\
+                  \"response_on_timeout\":\"respond-504\"}",
+            ),
+        )
+        .await;
+    assert_eq!(bad.status, 400, "{}", bad.body_string());
+    assert_eq!(bad.json()["error"]["code"], "bad_rules");
+}
+
+#[tokio::test]
+async fn put_rules_persists() {
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let body = br#"{"skip_extensions":["css"],"skip_out_of_scope":true,"overflow":"forward-newest","on_timeout":"forward","skip_mime_types":["image/","text/plain"],"hold_responses":true,"response_on_timeout":"drop"}"#;
+    let put = app
+        .send(
+            "PUT",
+            "/api/v1/intercept/rules",
+            &admin(&cookie),
+            Some(body),
+        )
+        .await;
+    assert_eq!(put.status, 200, "{}", put.body_string());
+
+    // The live rules changed.
+    let read = [
+        ("Cookie", cookie.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let live = app.get("/api/v1/intercept", &read).await.json()["rules"].clone();
+    assert_eq!(live["hold_responses"], true);
+    assert_eq!(live["response_on_timeout"], "drop");
+    assert_eq!(
+        live["skip_mime_types"],
+        serde_json::json!(["image/", "text/plain"])
+    );
+
+    // The same rules were written to the `intercept_rules` setting.
+    let stored = app
+        .state
+        .control
+        .lock()
+        .unwrap()
+        .setting_get("intercept_rules")
+        .unwrap()
+        .expect("the rules were persisted");
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored, live, "the persisted value is the live RulesDto");
+
+    // A refused body leaves both the live rules and the setting unchanged.
+    let bad = app
+        .send(
+            "PUT",
+            "/api/v1/intercept/rules",
+            &admin(&cookie),
+            Some(br#"{"skip_extensions":[],"skip_out_of_scope":true,"overflow":"sideways","on_timeout":"forward"}"#),
+        )
+        .await;
+    assert_eq!(bad.status, 400);
+    let again: serde_json::Value = serde_json::from_str(
+        &app.state
+            .control
+            .lock()
+            .unwrap()
+            .setting_get("intercept_rules")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(again, live);
+}

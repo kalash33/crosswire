@@ -45,7 +45,7 @@ async function mockKeys(page: Page): Promise<Harness> {
       json: {
         enabled: true,
         rules: RULES,
-        held: [{ id: HELD_ID, host: 'held.example', method: 'POST', path: '/h', size: 60, editable: true }],
+        held: [{ id: HELD_ID, host: 'held.example', kind: 'request', method: 'POST', path: '/h', size: 60, editable: true, tls: false, port: 80 }],
       },
     }),
   );
@@ -166,7 +166,7 @@ test('Settings groups shortcuts by scope in order', async ({ page }) => {
     global: ['send-to-repeater', 'toggle-intercept', 'decode-selection', 'copy-as-curl', 'copy-raw', 'show-shortcuts'],
     history: ['focus-search'],
     repeater: ['send', 'tab-next', 'tab-prev'],
-    intercept: ['forward', 'drop'],
+    intercept: ['forward', 'drop', 'intercept-response'],
     viewer: ['find'],
   };
   for (const [scope, actions] of Object.entries(members)) {

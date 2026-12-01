@@ -1,11 +1,13 @@
 //! Helpers for the loopback REST + WebSocket API listener that `serve`
-//! composes alongside the proxy: binding it, loading the persisted scope, and
-//! delivering the one-time bootstrap token out of band.
+//! composes alongside the proxy: binding it, loading the persisted scope and
+//! intercept rules, and delivering the one-time bootstrap token out of band.
 
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use crosswire_api::RulesDto;
+use crosswire_proxy::InterceptRules;
 use crosswire_scope::Scope;
 use crosswire_store::Control;
 use tokio::net::TcpListener;
@@ -14,6 +16,10 @@ use crate::error::CliError;
 
 /// The settings key holding the serialized project scope (`Scope` as JSON).
 pub(crate) const SETTING_SCOPE: &str = "scope";
+
+/// The settings key holding the intercept rules (the API's `RulesDto` as
+/// JSON, written by `PUT /intercept/rules`).
+pub(crate) const SETTING_INTERCEPT_RULES: &str = "intercept_rules";
 
 /// The settings key holding the proxy's bound address, written by `serve` at
 /// startup so `crosswire browser` can find it.
@@ -47,6 +53,29 @@ pub(crate) fn load_scope(control: &Control) -> Result<Scope, CliError> {
             }
         },
         None => Ok(Scope::default()),
+    }
+}
+
+/// Loads the persisted intercept rules, falling back to the defaults when
+/// nothing is stored or the stored value does not parse or names an unknown
+/// spelling (a warning is logged then). Rule fields the stored value lacks
+/// (a value written before they existed) take their defaults.
+pub(crate) fn load_intercept_rules(control: &Control) -> Result<InterceptRules, CliError> {
+    let raw = control
+        .setting_get(SETTING_INTERCEPT_RULES)
+        .map_err(|e| CliError::runtime("reading the stored intercept rules", e))?;
+    let Some(json) = raw else {
+        return Ok(InterceptRules::default());
+    };
+    let parsed = serde_json::from_str::<RulesDto>(&json)
+        .map_err(|e| e.to_string())
+        .and_then(|dto| dto.into_rules().map_err(|e| e.message));
+    match parsed {
+        Ok(rules) => Ok(rules),
+        Err(error) => {
+            tracing::warn!(%error, "the stored intercept rules did not load; starting with the default rules");
+            Ok(InterceptRules::default())
+        }
     }
 }
 
@@ -144,6 +173,59 @@ mod tests {
             .setting_put(SETTING_ENFORCE_STRICT, "false")
             .unwrap();
         assert!(!load_enforce_strict(&control).unwrap());
+        drop(control);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn load_intercept_rules_round_trips_and_falls_back() {
+        let (_tmp, store) = temp_store();
+        let control = store.control().unwrap();
+        // Absent → defaults.
+        assert_eq!(
+            load_intercept_rules(&control).unwrap(),
+            InterceptRules::default()
+        );
+        // A stored RulesDto round-trips.
+        let rules = InterceptRules {
+            skip_extensions: vec!["svg".into()],
+            hold_responses: true,
+            ..InterceptRules::default()
+        };
+        control
+            .setting_put(
+                SETTING_INTERCEPT_RULES,
+                &serde_json::to_string(&RulesDto::from(rules.clone())).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(load_intercept_rules(&control).unwrap(), rules);
+        // A 0.1.x-shaped value (no response fields) gets their defaults.
+        control
+            .setting_put(
+                SETTING_INTERCEPT_RULES,
+                r#"{"skip_extensions":[],"skip_out_of_scope":false,"overflow":"forward-oldest","on_timeout":"forward"}"#,
+            )
+            .unwrap();
+        let old = load_intercept_rules(&control).unwrap();
+        assert!(!old.skip_out_of_scope);
+        assert!(!old.hold_responses);
+        assert_eq!(
+            old.skip_mime_types,
+            InterceptRules::default().skip_mime_types
+        );
+        // Not JSON, or an unknown spelling → defaults.
+        for bad in [
+            "{not json",
+            r#"{"skip_extensions":[],"skip_out_of_scope":true,"overflow":"x","on_timeout":"forward"}"#,
+            r#"{"skip_extensions":[],"skip_out_of_scope":true,"overflow":"forward-newest","on_timeout":"forward","response_on_timeout":"respond-504"}"#,
+        ] {
+            control.setting_put(SETTING_INTERCEPT_RULES, bad).unwrap();
+            assert_eq!(
+                load_intercept_rules(&control).unwrap(),
+                InterceptRules::default(),
+                "{bad}"
+            );
+        }
         drop(control);
         store.close().unwrap();
     }

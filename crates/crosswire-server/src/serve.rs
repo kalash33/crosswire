@@ -13,8 +13,7 @@ use crosswire_api::{
 use crosswire_ca::{IssuerLimits, LeafIssuer};
 use crosswire_client::{DestinationGate, RustlsBackend, Transport};
 use crosswire_proxy::{
-    Budget, Handler, Intercept, InterceptRules, Proxy, ProxyAuth, ProxyConfig, ProxyDeps,
-    ProxyLimits,
+    Budget, Handler, Intercept, Proxy, ProxyAuth, ProxyConfig, ProxyDeps, ProxyLimits,
 };
 use crosswire_scope::{Compiled, Scope};
 use crosswire_store::{Project, Store, StoreConfig};
@@ -157,9 +156,8 @@ async fn serve_with_store(
 
     // The scope shared by the proxy, the intercept and the repeater, loaded
     // from the store if present. Strict mode is the flag OR the persisted
-    // setting. Intercept always starts disabled and with default rules: its
-    // rules are deliberately NOT persisted or loaded (that is on the pre-0.1.0
-    // backlog, pending Serialize/Deserialize on InterceptRules).
+    // setting. The intercept rules are loaded further down; intercept itself
+    // always starts disabled (its on/off state is not persisted).
     let loaded_scope = api_cmd::load_scope(&control)?;
     let compiled = loaded_scope.compile().unwrap_or_else(|e| {
         tracing::warn!(error = %e, "the stored scope did not compile; starting with an empty scope");
@@ -209,11 +207,12 @@ async fn serve_with_store(
     // (`ProxyDeps` has no budget field), so the intercept gets a matching one;
     // the two draw on separate budgets.
     let limits: ProxyLimits = cfg.limits.clone();
-    // Intercept starts disabled with default rules; rules are not persisted.
+    // Intercept starts disabled, with the rules `PUT /intercept/rules` last
+    // persisted (the defaults when none are stored or they do not load).
     let intercept = Arc::new(Intercept::new(
         &limits,
         Arc::clone(&scope),
-        InterceptRules::default(),
+        api_cmd::load_intercept_rules(&control)?,
         Arc::new(Budget::new(limits.body_budget)),
         store.sink(),
     ));

@@ -375,35 +375,71 @@ Drafts (the editor state per tab) are saved with
 `GET /api/v1/repeater/tabs`, read with `GET /api/v1/repeater/tabs/{id}` and
 deleted with `DELETE`. Reading needs `read`; writing needs `send`.
 
-## Intercept (requests)
+## Intercept
 
-Request intercept holds a request before it goes upstream so you can forward it
-unchanged, edit it, or drop it. It always starts **disabled** and **its rules
-are not saved**: after a restart it is off and the rules are back to their
-defaults. Response intercept is not built.
+Intercept holds a request before it goes upstream, or a response before it
+reaches the client, so you can forward it unchanged, edit it, or drop it.
+Requests and responses share one queue. Intercept always starts **disabled**
+(the on/off state is not saved), but the rules are saved with the project and
+come back after a restart.
 
 ```sh
 curl -s -H "Authorization: Bearer $ADMIN_SECRET" http://localhost:8081/api/v1/intercept
 ```
 
 ```json
-{"enabled":false,"rules":{"skip_extensions":["png","jpg","jpeg","gif","webp","svg","ico","woff","woff2","ttf","css","js","map"],"skip_out_of_scope":true,"overflow":"forward-newest","on_timeout":"forward"},"held":[]}
+{"enabled":false,"rules":{"skip_extensions":["png","jpg","jpeg","gif","webp","svg","ico","woff","woff2","ttf","css","js","map"],"skip_out_of_scope":true,"overflow":"forward-newest","on_timeout":"forward","skip_mime_types":["image/","font/","audio/","video/","text/css","text/javascript","application/javascript"],"hold_responses":false,"response_on_timeout":"forward"},"held":[]}
 ```
+
+Each entry in `held` has an `id`, a `kind` (`request` or `response`), `host`,
+`method` and `path` (of the request, for a response too), `size`, `editable`,
+`tls` and `port` (the upstream connection, so a held HTTPS request can be
+replayed with TLS on and the right port). A response also has its `status` and,
+when it has one, its `content_encoding`.
 
 | Route | Needs | What it does |
 |---|---|---|
-| `GET /api/v1/intercept` | `read` | Enabled flag, rules and the held requests |
-| `GET /api/v1/intercept/held/{id}/{part}` | `read` | A held request's original `head` or `body` bytes (`application/octet-stream`, with an `x-crosswire-length` header); any other `part` is `400`, and a body that was not buffered is `404` |
+| `GET /api/v1/intercept` | `read` | Enabled flag, rules and the held requests and responses |
+| `GET /api/v1/intercept/held/{id}/{part}` | `read` | A held entry's original `head` or `body` bytes (`application/octet-stream`, with an `x-crosswire-length` header); a response's body is de-chunked. Any other `part` is `400`, and a body that was not buffered is `404` |
 | `PUT /api/v1/intercept/enabled` | `admin` | `{"enabled":true}` |
-| `PUT /api/v1/intercept/rules` | `admin` | Replace the rules (`skip_extensions`, `skip_out_of_scope`, `overflow`: `forward-newest` or `forward-oldest`, `on_timeout`: `forward` or `respond-504`) |
-| `POST /api/v1/intercept/held/{id}/forward` | `send` | Forward unchanged, or with `{"head":"<base64>","body":"<base64>"}` to edit |
+| `PUT /api/v1/intercept/rules` | `admin` | Replace the rules (below) |
+| `POST /api/v1/intercept/held/{id}/forward` | `send` | Forward unchanged, or with `{"head":"<base64>","body":"<base64>"}` to edit; on a request, `"intercept_response":true` also holds its response, once |
 | `POST /api/v1/intercept/held/{id}/drop` | `send` | Drop it and close the client's connection |
-| `POST /api/v1/intercept/forward-all` | `send` | Forward every held request |
+| `POST /api/v1/intercept/forward-all` | `send` | Forward everything held |
+
+The rules:
+
+| Field | Meaning |
+|---|---|
+| `skip_extensions` | Path extensions never held (requests) |
+| `skip_out_of_scope` | Skip out-of-scope requests and their responses |
+| `overflow` | `forward-newest` or `forward-oldest` on a full queue |
+| `on_timeout` | `forward` or `respond-504` when a request hold times out |
+| `skip_mime_types` | Response media type prefixes never held by rule, matched without case (`image/` skips `image/png`); the default covers images, fonts, audio, video, CSS and JavaScript |
+| `hold_responses` | Hold every response that is not skipped, not only those asked for with `intercept_response`; default `false` |
+| `response_on_timeout` | `forward` or `drop` when a response hold times out; default `forward` |
+
+The three response fields are optional in `PUT /intercept/rules`, so a client
+that sends only the request fields keeps working and gets the defaults above.
+
+A held response's head is shown as received; its body is de-chunked. When you
+edit and forward it, the new body is framed to match your edited head: a head
+that still says `Transfer-Encoding: chunked` gets the body as one chunk (the
+original trailers are kept), otherwise the bytes are sent as given. The proxy
+does not fix `Content-Length` for you: if the edit changes `Content-Length`,
+`Transfer-Encoding` or `Connection`, or the body does not match the edited
+head's length, the client connection is closed after the response. If the
+response has a `Content-Encoding` (such as `gzip`), the body you see and edit is
+the encoded bytes. Forwarding a response without edits sends the original bytes.
+`intercept_response: true` on a held response is `400 not_a_request`. Dropping a
+response closes both connections and records the exchange as an error with the
+request, the response head and the captured body.
 
 Out-of-scope requests are never held under the default rules. A held body is
 editable up to 4 MiB; a larger or streamed body is held but cannot be edited,
-and a request held longer than 120 seconds follows `on_timeout`. The full list
-of limits is in the [`crosswire-proxy` README](../crates/crosswire-proxy/README.md).
+and an entry held longer than 120 seconds follows `on_timeout` (requests) or
+`response_on_timeout` (responses). The full list of limits is in the
+[`crosswire-proxy` README](../crates/crosswire-proxy/README.md).
 
 ## Reading the OpenAPI document
 

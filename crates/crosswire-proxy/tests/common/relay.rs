@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use crosswire_core::{ChangeOp, ChangeReason, DiagnosticCode};
-use crosswire_h1::{Parser, ParserConfig, Progress, RawMessage, ResponseContext};
+use crosswire_h1::{Parser, ParserConfig, Progress, ResponseContext};
 use crosswire_model::{Body, ConnectionInfo, Exchange, Head, MarkerKind, Message};
 use crosswire_proxy::{
     BoxFuture, Decision, Handler, HeldRequest, NoopHandler, ProxyConfig, ProxyLimits,
@@ -543,15 +543,13 @@ pub async fn host_header_differs_from_authority_is_forwarded_unchanged(via: Via)
     assert_eq!(conn(&ex[0]).target_addr(), "a.test");
 }
 
-/// Drops every request at its head.
+/// Drops every request at its head. Responses use the trait defaults
+/// (`holds_response` never holds), so they would be forwarded.
 struct DropAll;
 
 impl Handler for DropAll {
     fn on_request<'a>(&'a self, _req: HeldRequest<'a>) -> BoxFuture<'a, Decision> {
         Box::pin(async { Decision::Drop })
-    }
-    fn on_response_head(&self, _resp: &RawMessage, _req: &RawMessage) -> Decision {
-        Decision::Forward
     }
 }
 

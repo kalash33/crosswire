@@ -50,6 +50,8 @@ export interface EnabledBody {
 export interface ForwardBody {
   body?: string | null;
   head?: string | null;
+  /** On a held request: also hold its response, once. `true` on a held response is 400 `not_a_request`. */
+  intercept_response?: boolean | null;
 }
 
 /** The health response body. */
@@ -87,11 +89,17 @@ export interface PatchBody {
 
 /** The intercept rules, over the wire. */
 export interface RulesDto {
-  /** `forward` or `respond-504`. */
+  /** Hold every response that is not skipped, not only those asked for with `intercept_response`. Defaults to `false`. */
+  hold_responses?: boolean;
+  /** `forward` or `respond-504` on a request hold timeout. */
   on_timeout: string;
-  /** `forward-newest` or `forward-oldest`. */
+  /** `forward-newest` or `forward-oldest` on a full queue. */
   overflow: string;
+  /** `forward` or `drop` on a response hold timeout. Defaults to `forward`. */
+  response_on_timeout?: string;
   skip_extensions: string[];
+  /** Response media type prefixes never held by rule. */
+  skip_mime_types?: string[];
   skip_out_of_scope: boolean;
 }
 

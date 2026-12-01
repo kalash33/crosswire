@@ -8,8 +8,14 @@
 
   // Local draft of the rules; Save PUTs it. Rule strings are attacker-influenced
   // text: bound to <input> values only, never injected as markup.
-  let draft = $state<RulesDto>({ ...intercept.rules, skip_extensions: [...intercept.rules.skip_extensions] });
+  const copyRules = (r: RulesDto): RulesDto => ({
+    ...r,
+    skip_extensions: [...r.skip_extensions],
+    skip_mime_types: [...r.skip_mime_types],
+  });
+  let draft = $state<RulesDto>(copyRules(intercept.rules));
   let extText = $state(intercept.rules.skip_extensions.join(', '));
+  let mimeText = $state(intercept.rules.skip_mime_types.join(', '));
   let saved = $state(false);
 
   // Re-seed when the server's rules change underneath us (e.g. after refresh).
@@ -18,8 +24,9 @@
     const now = JSON.stringify(intercept.rules);
     if (now !== lastSeen) {
       lastSeen = now;
-      draft = { ...intercept.rules, skip_extensions: [...intercept.rules.skip_extensions] };
+      draft = copyRules(intercept.rules);
       extText = draft.skip_extensions.join(', ');
+      mimeText = draft.skip_mime_types.join(', ');
     }
   });
 
@@ -28,7 +35,12 @@
       .split(/[,\s]+/)
       .map((s) => s.trim().replace(/^\./, ''))
       .filter((s) => s !== '');
-    await intercept.putRules({ ...draft, skip_extensions });
+    // Media type prefixes (`image/`, `text/css`); commas or whitespace separate.
+    const skip_mime_types = mimeText
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => s !== '');
+    await intercept.putRules({ ...draft, skip_extensions, skip_mime_types });
     saved = intercept.error === null;
     if (saved) toasts.push({ kind: 'success', text: 'Intercept rules saved' });
     else toasts.push({ kind: 'error', text: intercept.error ?? 'Could not save rules' });
@@ -47,6 +59,14 @@
     Skip extensions
     <Input data-testid="rules-skip-ext" bind:value={extText} placeholder="png, jpg, css" />
   </label>
+  <label>
+    Never hold response types
+    <Input data-testid="rules-skip-mime" bind:value={mimeText} placeholder="image/, font/, text/css" />
+  </label>
+  <label class="inline">
+    <input type="checkbox" data-testid="rules-hold-responses" bind:checked={draft.hold_responses} />
+    Hold responses
+  </label>
   <label class="inline">
     <input type="checkbox" data-testid="rules-skip-oos" bind:checked={draft.skip_out_of_scope} />
     Skip out-of-scope
@@ -63,6 +83,13 @@
     <Select data-testid="rules-timeout" bind:value={draft.on_timeout}>
       <option value="forward">forward</option>
       <option value="respond-504">respond 504</option>
+    </Select>
+  </label>
+  <label>
+    On response timeout
+    <Select data-testid="rules-response-timeout" bind:value={draft.response_on_timeout}>
+      <option value="forward">forward</option>
+      <option value="drop">drop</option>
     </Select>
   </label>
   <div class="foot">

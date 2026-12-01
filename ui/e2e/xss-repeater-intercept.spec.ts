@@ -12,7 +12,8 @@ const COUNTS = {
   bytes_inline: 0, bytes_packs: 0, committed: 0, error: 0, exchanges: 0,
   history: 0, intruder: 0, markers: 0, repeater: 0,
 };
-const RULES = { skip_extensions: [], skip_out_of_scope: false, overflow: 'forward-newest', on_timeout: 'forward' };
+const RULES = { skip_extensions: [], skip_out_of_scope: false, overflow: 'forward-newest', on_timeout: 'forward',
+  skip_mime_types: [], hold_responses: false, response_on_timeout: 'forward' };
 const ALL = XSS_CORPUS.map((p) => p.value).join(' ');
 const ONE_LINE = ALL.replace(/[\r\n]/g, '');
 const LINES = XSS_CORPUS.map((p) => p.value).join('\n');
@@ -98,7 +99,7 @@ test('intercept: corpus in held host/method/path and held bytes is inert', async
   const violations = watch(page, origin);
   let enabled = false;
   const held = [{
-    id: HELD_ID, host: ONE_LINE, method: XSS_CORPUS[1].value, path: `/${ONE_LINE}`, size: 100, editable: true,
+    id: HELD_ID, host: ONE_LINE, method: XSS_CORPUS[1].value, path: `/${ONE_LINE}`, size: 100, editable: true, kind: 'request', tls: false, port: 80,
   }];
   const head = `POST /${ONE_LINE} HTTP/1.1\r\nHost: ${ONE_LINE}\r\nX-Evil: ${ONE_LINE}\r\n\r\n`;
 
@@ -138,6 +139,61 @@ test('intercept: corpus in held host/method/path and held bytes is inert', async
 
   const detail = page.getByTestId('intercept-detail');
   await expect(detail.locator('.cm-content').first()).toContainText(XSS_CORPUS[0].value);
+
+  await settle(page);
+  const live = await liveProbe(page);
+  expect(live.pwned).toBe(0);
+  expect(live.injected).toBe(0);
+  expect(new URL(page.url()).origin).toBe(origin);
+  expect(violations).toEqual([]);
+});
+
+test('intercept: corpus in a held RESPONSE (status line, headers, body, encoding chip) is inert', async ({ page, baseURL }) => {
+  const origin = new URL(baseURL!).origin;
+  const violations = watch(page, origin);
+  let enabled = false;
+  const held = [{
+    id: HELD_ID, kind: 'response', host: ONE_LINE, method: XSS_CORPUS[1].value, path: `/${ONE_LINE}`,
+    status: 200, content_encoding: ONE_LINE, size: 100, editable: true, tls: true, port: 443,
+  }];
+  const head = `HTTP/1.1 200 ${ONE_LINE}\r\nX-Evil: ${ONE_LINE}\r\nTransfer-Encoding: chunked\r\n\r\n`;
+
+  await page.route('**/api/v1/counts', (r) => r.fulfill({ status: 200, json: COUNTS }));
+  await page.route('**/api/v1/scope', (r) => r.fulfill({ status: 200, json: { include: [], exclude: [] } }));
+  await page.route(/\/api\/v1\/repeater\/tabs/, (r) => r.fulfill({ status: 200, json: [] }));
+  await page.route(/\/api\/v1\/intercept$/, (r) =>
+    r.fulfill({ status: 200, json: { enabled, rules: RULES, held: enabled ? held : [] } }),
+  );
+  await page.route(/\/api\/v1\/intercept\/enabled$/, (r) => {
+    enabled = (r.request().postDataJSON() as { enabled: boolean }).enabled;
+    r.fulfill({ status: 200, body: '' });
+  });
+  await page.route(/\/api\/v1\/intercept\/rules$/, (r) => r.fulfill({ status: 200, body: '' }));
+  await page.route(/\/api\/v1\/intercept\/held\/[^/]+\/head$/, (r) =>
+    r.fulfill({ status: 200, contentType: 'application/octet-stream', body: Buffer.from(head, 'latin1') }),
+  );
+  await page.route(/\/api\/v1\/intercept\/held\/[^/]+\/body$/, (r) =>
+    r.fulfill({ status: 200, contentType: 'application/octet-stream', body: Buffer.from(LINES, 'latin1') }),
+  );
+
+  await page.goto('/');
+  await expect(page.getByTestId('app-shell')).toBeVisible();
+  await page.getByTestId('nav-intercept').click();
+  await expect(page.getByTestId('intercept-view')).toBeVisible();
+  await page.getByTestId('intercept-toggle').click();
+  await expect.poll(() => enabled).toBe(true);
+  await page.getByTestId('nav-history').click();
+  await page.getByTestId('nav-intercept').click();
+
+  const row = page.getByTestId('held-row');
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('RESP');
+  for (const p of [XSS_CORPUS[0], XSS_CORPUS[1], XSS_CORPUS[8]]) await expect(row).toContainText(p.value);
+  await row.click();
+
+  const detail = page.getByTestId('intercept-detail');
+  await expect(detail.locator('.cm-content').first()).toContainText(XSS_CORPUS[0].value);
+  await expect(page.getByTestId('held-chips')).toContainText(XSS_CORPUS[0].value);
 
   await settle(page);
   const live = await liveProbe(page);

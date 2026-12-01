@@ -39,6 +39,7 @@ describe('keymap defaults (Burp-consistent)', () => {
         'show-shortcuts',
         'focus-search',
         'find',
+        'intercept-response',
       ].sort(),
     );
     expect(DEFAULT_BINDINGS).toEqual({
@@ -55,6 +56,7 @@ describe('keymap defaults (Burp-consistent)', () => {
       'show-shortcuts': '?',
       'focus-search': '/',
       find: 'ctrl+f',
+      'intercept-response': 'alt+r',
     });
     expect(ACTION_LABELS['focus-search']).toBe('Focus the History search');
     expect(ACTION_LABELS.find).toBe('Find in the message');
@@ -437,9 +439,23 @@ describe('keymap scopes', () => {
       'tab-prev': 'repeater',
       forward: 'intercept',
       drop: 'intercept',
+      'intercept-response': 'intercept',
       find: 'viewer',
     });
     for (const a of ACTIONS) expect(SCOPES).toContain(ACTION_SCOPES[a]);
+  });
+
+  it('intercept-response is Alt+R in the intercept scope and survives as a stored override', () => {
+    expect(DEFAULT_BINDINGS['intercept-response']).toBe('alt+r');
+    expect(ACTION_SCOPES['intercept-response']).toBe('intercept');
+    // ctrl+r stays the global send-to-repeater: no co-active clash.
+    expect(DEFAULT_BINDINGS['send-to-repeater']).toBe('ctrl+r');
+    const key = 'test.keymap.intercept-response';
+    localStorage.setItem(key, JSON.stringify({ 'intercept-response': 'ctrl+d' }));
+    const km = createKeymap(DEFAULT_BINDINGS, { storageKey: key });
+    localStorage.removeItem(key);
+    // Ctrl+D is Drop in the same scope, so the clash is dropped.
+    expect(km.chordFor('intercept-response')).toBe('alt+r');
   });
 
   it('coActive: nested and global scopes overlap, sibling views do not', () => {

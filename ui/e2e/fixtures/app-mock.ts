@@ -13,6 +13,9 @@ export const RULES = {
   skip_out_of_scope: false,
   overflow: 'forward-newest',
   on_timeout: 'forward',
+  skip_mime_types: ['image/', 'font/'],
+  hold_responses: false,
+  response_on_timeout: 'forward',
 };
 export const PROJECT = { name: 'acme-web', path: '/home/tester/work/acme-web' };
 export const HEALTH = { status: 'ok', schema_version: 3, format_version: 7, project: PROJECT };

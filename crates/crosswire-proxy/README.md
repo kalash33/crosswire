@@ -47,12 +47,15 @@ The `crosswire` binary that wires this crate to the store is
   inside a tunnel as the end of HTTP: the connection becomes an opaque tunnel
   and a `Tunnel` exchange records the byte counts (reason `Undelimitable` or
   `Ws`).
-- Calls a `Handler` on the request path (`on_request`, asynchronous) and at
-  the response head (`on_response_head`, synchronous). `Decision` is
-  `Forward`, `Drop`, `Modify { head, body, changes }` or `Respond504`. The
-  built-in `Intercept` handler holds a request (and its body up to
-  `intercept_hold`) for an operator to forward unchanged, edit-and-forward,
-  or drop; see **Request intercept** below.
+- Calls a `Handler` on the request path (`holds`, then `on_request`,
+  asynchronous) and at the final response head (`holds_response`, then
+  `on_response`, asynchronous, only when `holds_response` says so). Both
+  sides of an exchange carry the same `ExchangeTag`. `Decision` is
+  `Forward`, `Drop`, `Modify { head, body, changes }` or `Respond504`
+  (requests only). The
+  built-in `Intercept` handler holds a request or a response (and its body up
+  to `intercept_hold`) for an operator to forward unchanged, edit-and-forward,
+  or drop; see **Intercept** below.
 - Evaluates the project `scope` for every exchange — the connection identity
   (destination host or SNI) and the message identity (`Host` header) together
   — and records the verdict (`In`, `Out`, `Empty`, `HostMismatch`) on the
@@ -80,8 +83,8 @@ The `crosswire` binary that wires this crate to the store is
 | `ProxyConfig`, `ProxyAuth` | the bind address, `allow_non_loopback`, optional Basic credentials, `passthrough` and `accept_invalid_cert` host lists, and the limits; `validate()` |
 | `ProxyDeps` | the leaf issuer, the CA as DER, PEM and SPKI pin (served by the info page), the `Transport`, the `ExchangeSink`, the `Handler`, the `scope` (`Arc<RwLock<Compiled>>`) |
 | `ProxyLimits`, `ProxyLimitsBuilder` | every limit below, built from the spec defaults |
-| `Handler`, `Decision`, `HeldRequest`, `NoopHandler` | `holds`, `on_request` (async, body-aware), `on_response_head`; `Forward`, `Drop`, `Modify { head, body, changes }`, `Respond504`; `#[non_exhaustive]` |
-| `Intercept`, `InterceptRules`, `Overflow`, `OnTimeout`, `HeldSummary`, `EditedBytes`, `InterceptError` | the request-intercept service (a `Handler`) and its types |
+| `Handler`, `Decision`, `HeldRequest`, `HeldResponse`, `ExchangeTag`, `NoopHandler` | `holds`, `on_request` (async, body-aware), `holds_response`, `on_response` (async; defaults never hold); `Forward`, `Drop`, `Modify { head, body, changes }`, `Respond504`; `#[non_exhaustive]` |
+| `Intercept`, `InterceptRules`, `Overflow`, `OnTimeout`, `ResponseOnTimeout`, `HeldKind`, `HeldSummary`, `HeldBytes`, `EditedBytes`, `InterceptError` | the intercept service (a `Handler`) and its types |
 | `Budget` | the shared in-flight body budget (the server builds one and hands it to both the proxy and the `Intercept`) |
 | `Counters` | atomic counts: `accepted`, `refused_max_connections`, `refused_per_ip`, `refused_pending_connect`, `auth_failures`, `handshake_rejections`, `tunnels`, `exchanges`, `sink_full` |
 | `ProxyError` | `Config`, `NonLoopbackBind`, `AuthRequired`, `Bind`, `Io`, `Client`, `Tls`, `Protocol`, `Timeout`, `Limit`; `#[non_exhaustive]` |
@@ -116,7 +119,7 @@ The `crosswire` binary that wires this crate to the store is
   the apex), case-insensitive. A CONNECT is tunnelled when the SNI **or** the
   CONNECT authority matches.
 
-## Request intercept
+## Intercept
 
 The `Intercept` service implements `Handler`. The server builds one, shares it
 behind an `Arc` with both the proxy (as `ProxyDeps.handler`) and the API, and
@@ -127,12 +130,30 @@ the API drives it.
   (the default for any other `Handler`, including `NoopHandler`) the body
   streams through untouched — so the forwarding path is unchanged.
 - A held request (and its body, when the body fits under `intercept_hold` and
-  there is no `Expect: 100-continue`) waits on a queue. `held()` lists the
-  held requests; the API resolves each with `forward(id, None)` (unchanged),
-  `forward(id, Some(EditedBytes { head, body }))` (edit-and-forward, recorded
-  as `InterceptEdit` diffs), `drop(id)` (close the client), or `forward_all()`.
-  `subscribe()` is a `watch::Receiver<u64>` that changes whenever the held set
-  does.
+  there is no `Expect: 100-continue`) waits on a queue. It is shown in the
+  form that goes upstream (origin-form, `Proxy-Authorization` and
+  `Proxy-Connection` removed; ADR-0008). `held()` lists the held entries; the
+  API resolves each with `forward(id, None, _)` (unchanged),
+  `forward(id, Some(EditedBytes { head, body }), _)` (edit-and-forward,
+  recorded as `InterceptEdit` diffs), `drop(id)` (close the client), or
+  `forward_all()`. `subscribe()` is a `watch::Receiver<u64>` that changes
+  whenever the held set does. A client that leaves while held withdraws its
+  entry (a late forward is `NotHeld`) and is recorded as `Error`.
+- Responses are held by rule (`hold_responses`, off by default) or on demand
+  (`forward(request_id, _, true)` holds the response to that one request,
+  keyed by its `ExchangeTag`). Never held: interim `1xx`, a `101`, the answer
+  to a `CONNECT`, a media type in `skip_mime_types`, an out-of-scope exchange
+  under `skip_out_of_scope`. The body is buffered when it fits (shown
+  de-chunked); a larger `Content-Length` body is held head-only and not
+  editable, while a chunked or until-close body that outgrows the limit is
+  forwarded unmodified as it is read, without a hold. `Forward` sends the
+  original wire bytes; `Modify` frames the new body by the edited head (one
+  chunk plus the original trailers if still chunked, else as given) and
+  closes the client if it changed `Content-Length`, `Transfer-Encoding` or
+  `Connection`; `Drop` closes the client and records `Error`. The recorded
+  response is the upstream bytes, and an edit is recorded as response
+  `InterceptEdit` diffs. Requests and responses share one queue and its
+  `intercept_queue` limit.
 - A body larger than `intercept_hold` (or a chunked/until-close body, or one
   with `Expect: 100-continue`) is still held, but it is **not** buffered:
   `editable` is `false`, editing it is refused with `InterceptError::NotEditable`,
@@ -140,9 +161,11 @@ the API drives it.
 - `InterceptRules`: `skip_extensions` (never hold these path extensions),
   `skip_out_of_scope` (never hold an out-of-scope request), `overflow`
   (`ForwardNewest` or `ForwardOldest` when the queue is full), and `on_timeout`
-  (`Forward` or `Respond504` when a hold exceeds `intercept_hold_timeout`). A
-  timed-out `Respond504` answers a generated 504 (phase `intercept hold`),
-  recorded as an `Error` exchange.
+  (`Forward` or `Respond504` when a hold exceeds `intercept_hold_timeout`),
+  plus `skip_mime_types`, `hold_responses` and `response_on_timeout`
+  (`Forward` or `Drop`). A timed-out `Respond504` answers a generated 504
+  (phase `intercept hold`), recorded as an `Error` exchange. The time an
+  exchange spends held does not count against its `total` deadline.
 
 ## Failure behaviour
 

@@ -9,9 +9,20 @@ const RULES: RulesDto = {
   skip_out_of_scope: true,
   overflow: 'forward-newest',
   on_timeout: 'forward',
+  skip_mime_types: ['image/'],
+  hold_responses: false,
+  response_on_timeout: 'forward',
 };
-const H1: HeldDto = { id: 'A', host: 'a.test', method: 'GET', path: '/', size: 10, editable: true };
-const H2: HeldDto = { id: 'B', host: 'b.test', method: 'POST', path: '/x', size: 99, editable: false };
+const H1: HeldDto = {
+  id: 'A', kind: 'request', host: 'a.test', method: 'GET', path: '/', size: 10, editable: true, tls: false, port: 80,
+};
+const H2: HeldDto = {
+  id: 'B', kind: 'request', host: 'b.test', method: 'POST', path: '/x', size: 99, editable: false, tls: true, port: 8443,
+};
+const H3: HeldDto = {
+  id: 'C', kind: 'response', host: 'c.test', method: 'GET', path: '/r', status: 200, content_encoding: 'gzip',
+  size: 5, editable: true, tls: true, port: 443,
+};
 
 function status(over: Partial<InterceptStatus> = {}): InterceptStatus {
   return { enabled: false, rules: RULES, held: [H1, H2], ...over };
@@ -42,6 +53,26 @@ describe('intercept store', () => {
     expect(i.held.map((h) => h.id)).toEqual(['A', 'B']);
     expect(i.held[0].editable).toBe(true);
     expect(i.held[1].editable).toBe(false);
+  });
+
+  it('exposes response kind, status, encoding, tls and port', async () => {
+    const i = createIntercept({ api: mockApi({ getStatus: vi.fn().mockResolvedValue(status({ held: [H1, H3] })) }) });
+    await i.refresh();
+    expect(i.held[1]).toMatchObject({ kind: 'response', status: 200, content_encoding: 'gzip', tls: true, port: 443 });
+    expect(i.rules.hold_responses).toBe(false);
+    expect(i.rules.response_on_timeout).toBe('forward');
+  });
+
+  it('forward sends intercept_response with the original bytes or an edit', async () => {
+    const api = mockApi();
+    const i = createIntercept({ api });
+    await i.forward('A', undefined, { interceptResponse: true });
+    expect(api.postForward).toHaveBeenLastCalledWith('A', { intercept_response: true });
+    await i.forward('A', { head: latin1ToBytes('X') }, { interceptResponse: true });
+    const fb = (api.postForward as ReturnType<typeof vi.fn>).mock.calls[1][1];
+    expect(fb).toEqual({ head: btoa('X'), intercept_response: true });
+    await i.forward('A', { head: latin1ToBytes('X') });
+    expect('intercept_response' in (api.postForward as ReturnType<typeof vi.fn>).mock.calls[2][1]).toBe(false);
   });
 
   it('setEnabled PUTs {enabled} and reflects it', async () => {
