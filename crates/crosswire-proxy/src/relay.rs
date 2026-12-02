@@ -706,7 +706,16 @@ impl Relay {
 
         // Request out, final response head in; retried once on a fresh
         // connection when a reused one closed before answering.
-        let resp_ctx = ResponseContext::for_method(&method);
+        // The response answers the method that went upstream: a first-line
+        // rule or an operator edit may have changed it (a GET sent as HEAD
+        // gets a length with no body).
+        let sent_method = req
+            .rewritten
+            .split(|&b| b == b' ')
+            .next()
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&method);
+        let resp_ctx = ResponseContext::for_method(sent_method);
         let mut interim = Vec::new();
         let mut retried = false;
         let (resp_head, info, timing) = loop {

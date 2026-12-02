@@ -1049,3 +1049,31 @@ async fn heavy_body_rule_does_not_stall_other_exchanges() {
         "the second exchange waited for the slow body pass"
     );
 }
+
+/// A first-line rule that turns a GET into a HEAD: the response is read as
+/// the answer to a HEAD (a length, no body), not left waiting for a body
+/// the upstream never sends.
+#[tokio::test]
+async fn method_rule_response_read_for_sent_method() {
+    let rules = compile(
+        true,
+        vec![lit(1, Target::RequestFirstLine, "GET /", "HEAD /")],
+    );
+    let head_answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec();
+    let r = rig(rules, vec![head_answer]).await;
+    let mut c = r.open(&get_ka(r.port(), "/m")).await;
+    let got = read_until(&mut c, b"\r\n\r\n").await;
+    assert!(
+        got.starts_with(b"HTTP/1.1 200 OK"),
+        "{}",
+        String::from_utf8_lossy(&got)
+    );
+    let up = r.wait_upstream(4).await;
+    assert!(
+        up.starts_with(b"HEAD /m "),
+        "{}",
+        String::from_utf8_lossy(&up)
+    );
+    let ex = r.recorded(1).await;
+    assert_ne!(ex[0].state(), crosswire_model::ExchangeState::Error);
+}
