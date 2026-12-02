@@ -110,7 +110,37 @@ rule: `Applied { hits }`, `NoMatch`, `Skipped(reason)`, `Failed` or
   chunk with the original trailers.
 - `replay_forward` and `undo_reverse` are the `diffs` contract (format.md,
   ADR-0008): a response replays its changes forward from the canonical
-  bytes, a request undoes them in reverse.
+  bytes, a request undoes them in reverse. Each change's span addresses its
+  own rule's output, so changes replay in order, one at a time.
+
+## Off the reactor
+
+`Compiled::body_charge(side)` sums the compiled-size charges of a side's
+enabled body rules. `regex` is linear, but a large automaton (a counted
+repetition such as `a{2048}`) can make its lazy DFA give up and fall back to a
+scan that costs about the automaton's size per byte: hundreds of milliseconds
+on 16 KiB, against well under a millisecond for plain patterns. The relay runs
+a body pass inline only for a body of at most 64 KiB under a charge below
+64 KiB, and on the blocking pool otherwise.
+
+## Preview
+
+`Compiled::preview` runs every stage on one whole message (head and body as
+framed) the way the relay does: head rules; the relay's buffering exclusions
+(chunked request, `Expect: 100-continue`, a streaming or encoded response, a
+body over the hold limit, or a body the caller cut); body rules on the
+de-chunked body; then the `Content-Length` fix-up or the single-chunk re-emit.
+It returns the output bytes, the changes and the per-rule outcomes, and is the
+engine behind `POST /api/v1/rules/test`. It does no I/O; the counters of the
+set it runs on move, so the API runs it on a freshly compiled copy.
+
+## Benchmarks
+
+`cargo bench -p crosswire-rules --bench apply` (criterion) covers the spec §6
+rows: 20 header rules on a 1 KiB head (target < 25 µs), 5 regex body rules on
+64 KiB (< 1 ms), and the pathological patterns `(a|aa)*c`, `.*.*.*=` and
+`x*` on 1 and 4 MiB (< 250 ms at 4 MiB, 4 MiB/1 MiB time ratio ≤ 5). The
+measured numbers are in `bench/README.md`.
 
 [`RuleSet`]: crate::RuleSet
 [`Rule`]: crate::Rule

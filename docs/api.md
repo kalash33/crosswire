@@ -444,6 +444,83 @@ and an entry held longer than 120 seconds follows `on_timeout` (requests) or
 `response_on_timeout` (responses). The full list of limits is in the
 [`crosswire-proxy` README](../crates/crosswire-proxy/README.md).
 
+## Match and replace
+
+Match-and-replace rules rewrite requests and responses as they pass through
+the proxy: the start line, single header lines, or the whole body, with a
+literal or a regex and a `$`-template replacement. In this release the rules
+are driven through the API only; the UI view comes in a later release. The
+rule set is saved with the project, and its master switch starts as it was
+saved.
+
+| Route | Needs | What it does |
+|---|---|---|
+| `GET /api/v1/rules` | `read` | The rules document, `stats` (counters per enabled rule id since the set was last saved) and, when the stored set did not load, `load_error` |
+| `PUT /api/v1/rules` | `admin` | Replace the whole document. It is validated and compiled first; any problem is `422 rules_invalid` with every error in `error.errors` (`{rule_id?, field, code, message}`) and nothing changes |
+| `PUT /api/v1/rules/enabled` | `admin` | `{"enabled":true}`: the master switch. `409 rules_load_error` while the stored set did not load |
+| `POST /api/v1/rules/test` | `read` | Preview a draft or the live set on one message (below). Sends and records nothing |
+
+A document:
+
+```json
+{"format":"crosswire.match-replace","version":1,"enabled":true,"rules":[
+  {"id":"01JD0000000000000000000001","name":"admin flag","enabled":true,
+   "target":"response-body","match":{"type":"literal","pattern":"\"admin\":false"},
+   "replace":"\"admin\":true","applies_to":"in-scope","comment":""}]}
+```
+
+- `target`: `request-first-line`, `request-header`, `request-body`,
+  `response-first-line`, `response-header` or `response-body`. A header rule
+  matches each field line on its own (`^` and `$` anchor the line); an empty
+  pattern adds the replacement as a new header, and an empty result removes the
+  line. Body rules see the de-chunked body.
+- `match.type`: `literal` or `regex` (`regex::bytes`: linear time, no
+  look-around or back-references), with `case_insensitive`.
+- `replace`: `$$` is a `$`, `$1` or `${1}` a capture group; `${name}` is
+  reserved.
+- `applies_to`: `in-scope` (the default; also applies when no scope is set)
+  or `all`.
+- Rules run once each, in list order, on the bytes the previous rule left.
+  Every change is recorded in the exchange's `diffs` with reason
+  `{"match-replace":{"rule":"<id>"}}`. After a body change the
+  `Content-Length` is fixed, and a chunked body is sent as one chunk with its
+  trailers. A rule that changes `Content-Length`, `Transfer-Encoding` or
+  `Connection` closes the connection after the exchange.
+- Body rules skip a body over 4 MiB, a compressed response, a streaming
+  response (`text/event-stream`), a chunked request and a request that
+  expects `100-continue`; each skip is counted in `stats`.
+- Limits: 256 rules, a pattern up to 4 KiB, a replacement up to 64 KiB,
+  10,000 hits per rule per message, and fixed regex size limits
+  (`regex_too_big`).
+
+Preview a rule before saving it with `POST /rules/test`. Give a draft in
+`rules` (or omit it to run the live set), and either one side of a recorded
+exchange or raw base64 bytes (at most 4 MiB):
+
+```sh
+curl -s -H "Authorization: Bearer $READ_SECRET" -H 'Content-Type: application/json' \
+  -d '{"source":{"exchange":"01JD...","side":"response"}}' \
+  http://localhost:8081/api/v1/rules/test
+```
+
+```json
+{"output":"SFRUUC8xLjEgMjAw...","changes":[{"op":"replace","reason":{"match-replace":{"rule":"01JD0000000000000000000001"}},"start":120,"end":132}],"per_rule":[{"id":"01JD0000000000000000000001","outcome":"applied","hits":1}],"elapsed_us":41,"truncated_input":false}
+```
+
+`only` limits the run to some rule ids and `include_disabled` runs disabled
+rules too; the master switch is ignored. `scope_state` (`in`, `out`, `empty`,
+`host-mismatch`) overrides the exchange's. A raw response takes `method` (the
+request it answers; `HEAD` has no body). A stored body larger than 4 MiB is cut
+there and `truncated_input` is set; body rules then report `skipped`
+(`too-large`). The preview runs exactly the relay's stages and limits, off the
+request thread, and leaves the live counters alone.
+
+Rules can inject content into every page you browse, so a project or an
+imported rule set from someone else deserves a look before you turn it on.
+Saving and switching rules is audited (`rules.set`, `rules.enabled`, with the
+rule count only). When a copy is redacted, the bytes of a rule's or an
+intercept edit's recorded change are redacted whole.
+
 ## Reading the OpenAPI document
 
 ```sh

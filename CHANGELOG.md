@@ -25,6 +25,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `content_encoding`, `tls` and `port`, and takes `intercept_response` on
   forward. The new rule fields (`skip_mime_types`, `hold_responses`,
   `response_on_timeout`) are optional, so existing clients keep working.
+- Match and replace (API only for now; the UI view follows). Ordered rules
+  rewrite the request or response start line, single header lines or the whole
+  body, with a literal or a regex and a `$1`-style replacement. Rules apply to
+  in-scope traffic by default, run once each in list order, and every change
+  is recorded on the exchange with the rule that made it. After a body change
+  the `Content-Length` is fixed and a chunked body is sent as one chunk. A
+  rule that changes the framing headers closes the connection after the
+  exchange. Compressed, streaming and over-4 MiB bodies are left alone and
+  counted. The rules and their master switch are saved with the project;
+  saving and switching them is audited.
+- `POST /api/v1/rules/test` previews a draft or the saved rules on a recorded
+  exchange or on pasted bytes, and returns the result, the changes and what
+  each rule did, without sending or recording anything.
 
 ### Changed
 
@@ -40,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An edited response whose body no longer matches its head's framing (or whose
   edit changes `Content-Length`, `Transfer-Encoding` or `Connection`) is sent as
   given, and the browser connection is closed after it.
+
+- A redacted copy of a message now redacts the bytes of every change made by a
+  match-and-replace rule or an intercept edit whole, since they can be a bare
+  token the redaction policy would not recognise.
 
 ### Fixed
 
