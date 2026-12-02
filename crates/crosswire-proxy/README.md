@@ -81,7 +81,7 @@ The `crosswire` binary that wires this crate to the store is
 | --- | --- |
 | `Proxy` | `bind(cfg, deps)`, `from_listener(cfg, TcpListener, deps)`, `local_addr`, `counters`, `run(watch::Receiver<bool>)` |
 | `ProxyConfig`, `ProxyAuth` | the bind address, `allow_non_loopback`, optional Basic credentials, `passthrough` and `accept_invalid_cert` host lists, and the limits; `validate()` |
-| `ProxyDeps` | the leaf issuer, the CA as DER, PEM and SPKI pin (served by the info page), the `Transport`, the `ExchangeSink`, the `Handler`, the `scope` (`Arc<RwLock<Compiled>>`) |
+| `ProxyDeps` | the leaf issuer, the CA as DER, PEM and SPKI pin (served by the info page), the `Transport`, the `ExchangeSink`, the `Handler`, the `scope` (`Arc<RwLock<Compiled>>`), the match-and-replace `rules` (`Arc<RulesHandle>`) |
 | `ProxyLimits`, `ProxyLimitsBuilder` | every limit below, built from the spec defaults |
 | `Handler`, `Decision`, `HeldRequest`, `HeldResponse`, `ExchangeTag`, `NoopHandler` | `holds`, `on_request` (async, body-aware), `holds_response`, `on_response` (async; defaults never hold); `Forward`, `Drop`, `Modify { head, body, changes }`, `Respond504`; `#[non_exhaustive]` |
 | `Intercept`, `InterceptRules`, `Overflow`, `OnTimeout`, `ResponseOnTimeout`, `HeldKind`, `HeldSummary`, `HeldBytes`, `EditedBytes`, `InterceptError` | the intercept service (a `Handler`) and its types |
@@ -312,7 +312,7 @@ The relay itself holds at most one 64 KiB read buffer per direction, so a
 use std::sync::Arc;
 use crosswire_ca::{Ca, FileKeyStore, IssuerLimits, LeafIssuer};
 use crosswire_client::{DestinationGate, RustlsBackend, Transport};
-use crosswire_proxy::{NoopHandler, Proxy, ProxyConfig, ProxyDeps};
+use crosswire_proxy::{NoopHandler, Proxy, ProxyConfig, ProxyDeps, RulesHandle};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -335,6 +335,9 @@ let deps = ProxyDeps {
     scope: Arc::new(std::sync::RwLock::new(
         crosswire_scope::Scope::default().compile().unwrap(),
     )),
+    // No match-and-replace rules: every exchange takes the fast path. The
+    // server shares one handle with the rules API and swaps sets into it.
+    rules: Arc::new(RulesHandle::empty()),
     resolve_override: None,
 };
 let cfg = ProxyConfig::new("127.0.0.1:8080".parse()?);

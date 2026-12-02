@@ -17,12 +17,16 @@ use bytes::{Bytes, BytesMut};
 use crosswire_client::{ClientError, Conn, Target};
 use crosswire_core::{ChangeOp, ChangeReason, Diagnostic, Span};
 use crosswire_h1::{
-    BodyEncoder, BodyFraming, ParseError, Parser, ParserConfig, Progress, RawMessage,
-    ResolutionRule, ResponseContext, StartLine,
+    BodyFraming, ParseError, Parser, ParserConfig, Progress, RawMessage, ResolutionRule,
+    ResponseContext, StartLine,
 };
 use crosswire_model::{
     ConnectionInfo, Diff, ExchangeState, Marker, MarkerKind, Message, ScopeState, Timing,
     TunnelReason,
+};
+use crosswire_rules::{
+    body_rules_apply, content_length_fixup, offset_changes, rechunk_single, BodyOut, Compiled,
+    Side as RuleSide, TargetMask,
 };
 use crosswire_scope::{Input, PairVerdict, Scheme};
 use std::sync::PoisonError;
@@ -39,6 +43,7 @@ use crate::listener::{self, ConnCtx, Shared};
 use crate::pump::{Clock, Probe, Pump, PumpEnd, PumpFail};
 use crate::record::{reparse, RecordCtx};
 use crate::rewrite::{rewrite_request_head, Mode};
+use crate::rules;
 use crate::{front, mitm, tunnel, Decision, ProxyError};
 
 /// Most interim (1xx) responses forwarded before the final one.
@@ -118,6 +123,46 @@ struct Req {
     scope_state: ScopeState,
 }
 
+/// A request on the slow path (held, or a rule may apply): rewritten for
+/// the upstream, then changed by the rules, before the handler sees it.
+struct ReqStage {
+    /// The head bytes that go upstream.
+    bytes: Bytes,
+    /// From the head as the client sent it to `bytes` (and the rewritten
+    /// body), in stage order.
+    diffs: Vec<Diff>,
+    /// `bytes`, parsed; the client's head when the rewrite did not re-parse.
+    shown: RawMessage,
+    /// Whether `shown` is `bytes`: the rules run only then.
+    parsed: bool,
+    /// A rule changed a framing header: the upstream connection is not
+    /// reused after this exchange (spec §3.3).
+    framing_touched: bool,
+}
+
+impl ReqStage {
+    /// The automatic rewrite of `head` (origin-form, proxy headers removed).
+    fn rewrite(head: &RawMessage, mode: &Mode, cfg: &ParserConfig) -> ReqStage {
+        let (bytes, diffs) = rewrite_request_head(head, mode);
+        let parsed = if diffs.is_empty() {
+            Some(head.clone())
+        } else {
+            reparse(cfg, &bytes)
+        };
+        let (shown, parsed) = match parsed {
+            Some(m) => (m, true),
+            None => (head.clone(), false),
+        };
+        ReqStage {
+            bytes,
+            diffs,
+            shown,
+            parsed,
+            framing_touched: false,
+        }
+    }
+}
+
 /// The open upstream connection.
 struct Upstream {
     io: Box<dyn Conn>,
@@ -168,14 +213,15 @@ enum HeadOutcome {
     Dropped,
 }
 
-/// How a response hold ended ([`Relay::hold_response`]).
+/// How a buffered or held response ended ([`Relay::buffered_response`]).
 enum RespHold {
     /// Nothing was sent or buffered: relay the response as if unheld.
     Stream,
     /// The whole response reached the client (forwarded from the buffer,
-    /// edited, or spilled past the hold limit); its body ended as `end`.
-    /// `diffs` take the upstream bytes to what the client got; `close`
-    /// when an edit changed the framing headers.
+    /// rewritten, edited, or spilled past the hold limit); its body ended as
+    /// `end`. `diffs` follow the head rules' own on the way from the
+    /// upstream bytes to what the client got; `close` when an edit changed
+    /// the framing headers.
     Sent {
         end: PumpEnd,
         diffs: Vec<Diff>,
@@ -378,31 +424,72 @@ impl Relay {
         );
 
         // The handler (intercept) decides from the head alone whether to
-        // hold this request. Only a held request is buffered; everything
-        // else streams exactly as before, so the forwarding path is
-        // unchanged.
+        // hold this request, and the rules from the scope verdict whether any
+        // of them may apply. With neither, the request streams exactly as
+        // before: the fast path costs one snapshot load and a mask check.
         let conn_info = self.client_info();
         let hold = handler.holds(&head, &conn_info, scope_state);
         // Ties this request to its response for the response hooks.
         let tag = ExchangeTag::next();
+        let rule_set = shared.deps.rules.load();
+        // A CONNECT starts a tunnel: neither it nor its answer is rewritten.
+        let is_connect = method.eq_ignore_ascii_case(b"CONNECT");
+        let req_mask = if is_connect {
+            TargetMask::EMPTY
+        } else {
+            rule_set.wants(RuleSide::Request, scope_state)
+        };
 
-        // A held body is buffered (`crate::buffer`) when it fits under the
-        // hold limit, so it can be edited while held; a larger, chunked or
-        // 100-continue body (buffering that would deadlock the client) is
-        // forwarded unedited. A held body is kept in two copies, each bounded
-        // by `intercept_hold` and charged to the budget: the capture
-        // (recorded) and the buffered copy (written upstream on forward, its
-        // bytes reserved for as long as `held_body` lives).
+        // On the slow path the request is rewritten for the upstream before
+        // anything else (ADR-0008 D2: origin-form, without the proxy's own
+        // headers) and the head rules run on that, so the rules and the
+        // operator see what goes upstream. On the fast path the rewrite
+        // stays at forward.
+        let mut stage =
+            (hold || !req_mask.is_empty()).then(|| ReqStage::rewrite(&head, &mode, &limits.parse));
+        if let Some(st) = stage.as_mut() {
+            if req_mask.wants_head() && st.parsed {
+                let out = rule_set.apply_head(
+                    &st.shown,
+                    RuleSide::Request,
+                    scope_state,
+                    &limits.parse,
+                    None,
+                );
+                if !out.changes.is_empty() {
+                    st.diffs.extend(out.changes.iter().map(Diff::from));
+                    st.bytes = out.message.bytes().clone();
+                    st.shown = out.message;
+                    st.framing_touched = out.framing_touched;
+                }
+            }
+        }
+        // Body rules need the whole body, under a framing the client's head
+        // and the rewritten one agree on (a rule that touched the framing
+        // headers leaves the body alone).
+        let body_rules = req_mask.wants_body()
+            && body_rules_apply(&head)
+            && stage
+                .as_ref()
+                .is_some_and(|st| st.parsed && !st.framing_touched && body_rules_apply(&st.shown));
+
+        // A held body, or one a body rule may rewrite, is buffered
+        // (`crate::buffer`) when it fits under the hold limit; a larger,
+        // chunked or 100-continue body (buffering that would deadlock the
+        // client) is forwarded unedited. A buffered body is kept in two
+        // copies, each bounded by `intercept_hold` and charged to the budget:
+        // the capture (recorded) and the buffered copy (written upstream on
+        // forward, its bytes reserved for as long as `held_body` lives).
         let hold_limit = limits.intercept_hold.min(limits.capture_cap);
         let mut req_cap = CaptureBuf::new(limits.capture_cap, &shared.budget);
         let mut held_body: Option<BufferedBody> = None;
         let mut body_done = false;
         let mut editable = false;
-        if hold {
+        if hold || body_rules {
             self.req_pump.set_limits(Some(limits.idle), Some(deadline));
             let want = Want {
                 side: Side::Request,
-                purpose: Purpose::Hold,
+                purpose: if hold { Purpose::Hold } else { Purpose::Rules },
                 limit: hold_limit,
                 budget: &shared.budget,
             };
@@ -422,11 +509,22 @@ impl Relay {
                 Ok(BufferOutcome::Complete(body)) => {
                     editable = true;
                     if body.framing != Framing::None {
+                        if body_rules {
+                            self.count_rules_buffer();
+                        }
                         body_done = true;
                         held_body = Some(body);
                     }
                 }
-                Ok(BufferOutcome::NotBuffered(_)) => {}
+                Ok(BufferOutcome::NotBuffered(reason)) => {
+                    if body_rules {
+                        rule_set.skip_body(
+                            RuleSide::Request,
+                            scope_state,
+                            rules::skip_reason(reason),
+                        );
+                    }
+                }
                 Ok(BufferOutcome::Spilled { .. }) => {
                     debug_assert!(false, "a request body never spills");
                     return Ok(Next::Close { linger: false });
@@ -446,31 +544,53 @@ impl Relay {
                     return Ok(self.respond(client, draft, 400, "Bad Request", &body).await);
                 }
                 Err(fail) => {
-                    tracing::debug!(peer = %self.peer, error = ?fail, "client left mid-request-body while holding");
+                    tracing::debug!(peer = %self.peer, error = ?fail, "client left mid-request-body while buffering");
                     return Ok(Next::Close { linger: false });
                 }
             }
         }
         let mut prebuffered: Option<Bytes> = held_body.as_ref().map(|b| b.wire.clone());
 
-        // A held request is rewritten before the hold, so the operator sees
-        // and edits what goes upstream (ADR-0008 D2): origin-form, without
-        // the proxy's own headers. Unheld, the rewrite stays at forward.
-        let upstream_form = hold.then(|| {
-            let (bytes, diffs) = rewrite_request_head(&head, &mode);
-            let shown = if diffs.is_empty() {
-                head.clone()
-            } else {
-                reparse(&limits.parse, &bytes).unwrap_or_else(|| head.clone())
-            };
-            (bytes, diffs, shown)
-        });
+        // Body rules on the buffered body, then the Content-Length fix-up
+        // (spec §3.3). What goes upstream is the canonical request, so the
+        // capture is replaced by the rewritten body; the diffs lead back to
+        // what the client sent.
+        if let (true, Some(body), Some(st)) = (body_rules, held_body.as_ref(), stage.as_mut()) {
+            let out = rules::apply_body(
+                &rule_set,
+                body.decoded.clone(),
+                RuleSide::Request,
+                scope_state,
+                hold_limit,
+            )
+            .await;
+            if !out.changes.is_empty() {
+                let whole = st.shown.clone().with_inline_body(out.body.clone());
+                // A fix-up that does not re-parse discards the body rules'
+                // result (fail-open): the original body goes upstream.
+                if let Ok(fix) = content_length_fixup(&whole, &limits.parse, None) {
+                    st.diffs.extend(
+                        offset_changes(out.changes, st.bytes.len())
+                            .iter()
+                            .map(Diff::from),
+                    );
+                    if let Some(fixed) = fix {
+                        st.diffs.extend(fixed.changes.iter().map(Diff::from));
+                        st.bytes = fixed.message.bytes().clone();
+                        st.shown = fixed.message;
+                    }
+                    req_cap = CaptureBuf::new(limits.capture_cap, &shared.budget);
+                    req_cap.push(&out.body);
+                    prebuffered = Some(out.body);
+                }
+            }
+        }
 
         // Ask the handler (intercept) what to do with the request. While a
         // hold is pending the client is watched: one that leaves withdraws
         // the hold, and the time held does not count against `total`.
         let request = HeldRequest {
-            head: upstream_form.as_ref().map_or(&head, |(_, _, shown)| shown),
+            head: stage.as_ref().map_or(&head, |st| &st.shown),
             body: prebuffered.as_ref(),
             conn: &conn_info,
             scope_state,
@@ -491,9 +611,9 @@ impl Relay {
         } else {
             Some(handler.on_request(request).await)
         };
-        let (pre_rewritten, pre_diffs) = match upstream_form {
-            Some((bytes, diffs, _)) => (Some(bytes), diffs),
-            None => (None, Vec::new()),
+        let (pre_rewritten, pre_diffs, req_framing_touched) = match stage {
+            Some(st) => (Some(st.bytes), st.diffs, st.framing_touched),
+            None => (None, Vec::new(), false),
         };
         let Some(decision) = decision else {
             tracing::debug!(peer = %self.peer, "client left while its request was held");
@@ -546,8 +666,9 @@ impl Relay {
                 changes,
             } => {
                 // The operator's bytes go upstream as given and are recorded
-                // as the canonical request. They edited the rewritten head,
-                // so its diffs come first, then the edit's.
+                // as the canonical request. They edited the rewritten head
+                // (after the rules), so those diffs come first, then the
+                // edit's.
                 let mut diffs = pre_diffs;
                 diffs.extend(changes.iter().map(Diff::from));
                 req_cap = CaptureBuf::new(limits.capture_cap, &shared.budget);
@@ -585,7 +706,16 @@ impl Relay {
 
         // Request out, final response head in; retried once on a fresh
         // connection when a reused one closed before answering.
-        let resp_ctx = ResponseContext::for_method(&method);
+        // The response answers the method that went upstream: a first-line
+        // rule or an operator edit may have changed it (a GET sent as HEAD
+        // gets a length with no body).
+        let sent_method = req
+            .rewritten
+            .split(|&b| b == b' ')
+            .next()
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&method);
+        let resp_ctx = ResponseContext::for_method(sent_method);
         let mut interim = Vec::new();
         let mut retried = false;
         let (resp_head, info, timing) = loop {
@@ -706,18 +836,60 @@ impl Relay {
         let upgrade = status == Some(101)
             || matches!(resolved(resp_head.head().framing()), BodyFraming::Upgrade);
 
-        // A handler that holds the response decides before any of it is
-        // forwarded; its body is buffered first when it fits (ADR-0008).
+        // The response head rules run first; then, when a hold or a body
+        // rule needs the whole body, it is buffered, rewritten and fixed up,
+        // and the handler decides (spec §3.1). Interim heads went to the
+        // client already and are never rewritten; a 101 head is (D18), the
+        // tunnel after it is not. The capture always gets the upstream bytes.
+        let resp_mask = if is_connect {
+            TargetMask::EMPTY
+        } else {
+            rule_set.wants(RuleSide::Response, scope_state)
+        };
         let mut resp_cap = CaptureBuf::new(limits.capture_cap, &shared.budget);
         let mut resp_diffs = Vec::new();
         let mut close_client = false;
+        let mut ruled_head: Option<RawMessage> = None;
+        if resp_mask.wants_head() {
+            let out = rule_set.apply_head(
+                &resp_head,
+                RuleSide::Response,
+                scope_state,
+                &limits.parse,
+                Some(resp_ctx),
+            );
+            if !out.changes.is_empty() {
+                resp_diffs.extend(out.changes.iter().map(Diff::from));
+                // A rule that touched the framing headers closes the client
+                // after this response (spec §3.3).
+                close_client = out.framing_touched;
+                ruled_head = Some(out.message);
+            }
+        }
+        let body_rules = resp_mask.wants_body()
+            && !upgrade
+            && !close_client
+            && body_rules_apply(&resp_head)
+            && ruled_head.as_ref().is_none_or(body_rules_apply);
         let mut relayed: Option<PumpEnd> = None;
-        if !upgrade && handler.holds_response(tag, &resp_head, &req.head, scope_state) {
+        let hold = !upgrade
+            && handler.holds_response(
+                tag,
+                ruled_head.as_ref().unwrap_or(&resp_head),
+                &req.head,
+                scope_state,
+            );
+        if hold || body_rules {
             let held = self
-                .hold_response(
+                .buffered_response(
                     client,
-                    (&resp_head, &req.head, resp_ctx),
-                    (tag, scope_state),
+                    (
+                        &resp_head,
+                        ruled_head.as_ref().unwrap_or(&resp_head),
+                        &req.head,
+                        resp_ctx,
+                    ),
+                    (tag, scope_state, hold, body_rules.then_some(&rule_set)),
                     &info,
                     &mut resp_cap,
                     &mut deadline,
@@ -727,8 +899,8 @@ impl Relay {
                 RespHold::Stream => {}
                 RespHold::Sent { end, diffs, close } => {
                     relayed = Some(end);
-                    resp_diffs = diffs;
-                    close_client = close;
+                    resp_diffs.extend(diffs);
+                    close_client |= close;
                 }
                 RespHold::Abort | RespHold::Failed(_) => {
                     if let RespHold::Failed(fail) = &held {
@@ -748,7 +920,10 @@ impl Relay {
         let end = if let Some(end) = relayed {
             Ok(end)
         } else {
-            if let Err(e) = self.resp_pump.send(client, resp_head.bytes()).await {
+            let head_out = ruled_head
+                .as_ref()
+                .map_or(resp_head.bytes(), RawMessage::bytes);
+            if let Err(e) = self.resp_pump.send(client, head_out).await {
                 tracing::debug!(peer = %self.peer, error = ?e, "client gone before the response head");
                 let mut draft = self.draft(req, req_cap, info, timing);
                 draft.resp_head = Some(resp_head);
@@ -765,6 +940,7 @@ impl Relay {
                 };
                 let mut draft = self.draft(req, req_cap, info.clone(), timing);
                 draft.resp_head = Some(resp_head);
+                draft.resp_diffs = resp_diffs;
                 draft.interim = interim;
                 self.submit(draft);
                 return Ok(self
@@ -826,6 +1002,12 @@ impl Relay {
             self.extra_bytes_marker();
             self.drop_upstream();
         }
+        if req_framing_touched {
+            // A rule changed the request's framing headers: the upstream may
+            // read this exchange differently from the relay, so its
+            // connection never carries another one.
+            self.drop_upstream();
+        }
         if body_done && depth > limits.max_pipelined {
             shared.recorder.submit_marker(Marker::new(
                 MarkerKind::LimitExceeded,
@@ -843,29 +1025,39 @@ impl Relay {
         })
     }
 
-    /// Holds the response for the handler, after
-    /// [`holds_response`](crate::Handler::holds_response) said so and before
-    /// any of it reaches the client.
+    /// The response body when a hold or a body rule needs all of it before
+    /// any of it reaches the client, after the head rules (`client_head` is
+    /// their output, `resp_head` the upstream head).
     ///
     /// The body is buffered first when it fits under the hold limit
-    /// (`crate::buffer`; the payload is shown de-chunked); a larger
-    /// `Content-Length` body is held head-only, with the upstream left
-    /// unread (backpressure) until the decision; a chunked or until-close
-    /// body that passes the limit has already gone to the client unmodified
-    /// (spill), so there is nothing left to hold. While held, the client is
-    /// watched for leaving, and the time held is added to `deadline`.
+    /// (`crate::buffer`); a larger `Content-Length` body is not (a hold is
+    /// then head-only, with the upstream left unread until the decision); a
+    /// chunked or until-close body that passes the limit has already gone to
+    /// the client unmodified (spill). A body the rules cannot take (too
+    /// large, encoded, streaming, budget) is counted as skipped for them.
     ///
-    /// `Forward` sends the original wire bytes. `Modify` (editable only;
-    /// otherwise it forwards) sends the edited head and frames the body by
-    /// it: one chunk plus the original trailers when it is still chunked,
-    /// else the bytes as given. The upstream bytes stay the canonical
-    /// response, and the edit is recorded as `intercept-edit` diffs against
-    /// them (the head, then the wire body).
-    async fn hold_response(
+    /// `rule_set`, when given, then rewrites the buffered payload, and the
+    /// result is framed again: `Content-Length` fixed up, or one chunk with
+    /// the original trailers. With `hold` the handler sees that post-rule
+    /// response while the client is watched for leaving, and the time held
+    /// is added to `deadline`.
+    ///
+    /// `Forward` sends the post-rule bytes (the original wire bytes when no
+    /// rule changed the body). `Modify` (editable only; otherwise it
+    /// forwards) sends the edited head and frames the body by it: one chunk
+    /// plus the original trailers when it is still chunked, else the bytes
+    /// as given. The upstream bytes stay the canonical response; the rule
+    /// and operator edits are recorded as diffs against them.
+    async fn buffered_response(
         &mut self,
         client: &mut dyn Conn,
-        (resp_head, req_head, resp_ctx): (&RawMessage, &RawMessage, ResponseContext),
-        (tag, scope_state): (ExchangeTag, ScopeState),
+        (resp_head, client_head, req_head, resp_ctx): (
+            &RawMessage,
+            &RawMessage,
+            &RawMessage,
+            ResponseContext,
+        ),
+        (tag, scope_state, hold, rule_set): (ExchangeTag, ScopeState, bool, Option<&Arc<Compiled>>),
         info: &ConnectionInfo,
         resp_cap: &mut CaptureBuf,
         deadline: &mut Instant,
@@ -873,11 +1065,17 @@ impl Relay {
         let shared = Arc::clone(&self.shared);
         let limits = &shared.cfg.limits;
         let handler = &*shared.deps.handler;
+        let hold_limit = limits.intercept_hold.min(limits.capture_cap);
         let want = Want {
             side: Side::Response,
-            purpose: Purpose::Hold,
-            limit: limits.intercept_hold.min(limits.capture_cap),
+            purpose: if hold { Purpose::Hold } else { Purpose::Rules },
+            limit: hold_limit,
             budget: &shared.budget,
+        };
+        let skip = |why: crosswire_rules::SkipReason| {
+            if let Some(set) = rule_set {
+                set.skip_body(RuleSide::Response, scope_state, why);
+            }
         };
         let up = self.upstream.as_mut().expect("connected above");
         let outcome = buffer::buffer_body(
@@ -887,18 +1085,22 @@ impl Relay {
             resp_cap,
             resp_head,
             &want,
-            (&mut *client, Some(resp_head.bytes().as_ref())),
+            (&mut *client, Some(client_head.bytes().as_ref())),
         )
         .await;
         let body = match outcome {
             Ok(BufferOutcome::Complete(body)) => Some(body),
-            Ok(BufferOutcome::NotBuffered(_)) => None,
+            Ok(BufferOutcome::NotBuffered(why)) => {
+                skip(rules::skip_reason(why));
+                None
+            }
             Ok(BufferOutcome::Spilled { end, .. }) => {
+                skip(crosswire_rules::SkipReason::TooLarge);
                 return RespHold::Sent {
                     end,
                     diffs: Vec::new(),
                     close: false,
-                }
+                };
             }
             Err(fail) => {
                 if let PumpFail::Parse(e) = &fail {
@@ -916,31 +1118,72 @@ impl Relay {
             }
         };
 
-        let held_at = Instant::now();
-        let decision = {
-            let held = HeldResponse {
-                head: resp_head,
-                req_head,
-                body: body.as_ref().map(|b| &b.decoded),
-                conn: info,
-                tls: self.dest.tls,
-                port: self.dest.port,
-                tag,
-                scope_state,
-                editable: body.is_some(),
-            };
-            tokio::select! {
-                biased;
-                d = handler.on_response(held) => Some(d),
-                () = self.req_pump.watch_close(client, HOLD_WATCH) => None,
+        // What the client gets unless the operator edits it: the head after
+        // the rules, and the body as read or as the body rules left it.
+        let mut shown = client_head.clone();
+        let mut diffs = Vec::new();
+        let (mut wire, mut payload) = body.as_ref().map_or((Bytes::new(), Bytes::new()), |b| {
+            (b.wire.clone(), b.decoded.clone())
+        });
+        if let (Some(set), Some(b)) = (rule_set, body.as_ref()) {
+            // A hold buffers an encoded body too; the rules never take one.
+            match buffer::plan(resp_head, Side::Response, Purpose::Rules, hold_limit) {
+                Err(why) => skip(rules::skip_reason(why)),
+                Ok(_) if b.framing == Framing::None => {}
+                Ok(_) => {
+                    self.count_rules_buffer();
+                    let out = rules::apply_body(
+                        set,
+                        b.decoded.clone(),
+                        RuleSide::Response,
+                        scope_state,
+                        hold_limit,
+                    )
+                    .await;
+                    if !out.changes.is_empty() {
+                        if let Some((h, w, p, d)) =
+                            reframe_body(&shown, b, out, &limits.parse, resp_ctx)
+                        {
+                            shown = h;
+                            wire = w;
+                            payload = p;
+                            diffs = d;
+                        }
+                    }
+                }
             }
-        };
-        *deadline += held_at.elapsed();
-        self.resp_pump
-            .set_limits(Some(limits.idle), Some(*deadline));
-        let Some(decision) = decision else {
-            tracing::debug!(peer = %self.peer, "client left while its response was held");
-            return RespHold::Abort;
+        }
+
+        let decision = if hold {
+            let held_at = Instant::now();
+            let decision = {
+                let held = HeldResponse {
+                    head: &shown,
+                    req_head,
+                    body: body.as_ref().map(|_| &payload),
+                    conn: info,
+                    tls: self.dest.tls,
+                    port: self.dest.port,
+                    tag,
+                    scope_state,
+                    editable: body.is_some(),
+                };
+                tokio::select! {
+                    biased;
+                    d = handler.on_response(held) => Some(d),
+                    () = self.req_pump.watch_close(client, HOLD_WATCH) => None,
+                }
+            };
+            *deadline += held_at.elapsed();
+            self.resp_pump
+                .set_limits(Some(limits.idle), Some(*deadline));
+            let Some(decision) = decision else {
+                tracing::debug!(peer = %self.peer, "client left while its response was held");
+                return RespHold::Abort;
+            };
+            decision
+        } else {
+            Decision::Forward
         };
         let Some(body) = body else {
             return match decision {
@@ -953,7 +1196,7 @@ impl Relay {
         } else {
             PumpEnd::Done
         };
-        let (head_out, body_out, diffs, close) = match decision {
+        let (head_out, body_out, close) = match decision {
             Decision::Drop => return RespHold::Abort,
             Decision::Modify {
                 head: new_head,
@@ -966,7 +1209,7 @@ impl Relay {
                     .is_some_and(|h| matches!(resolved(h.head().framing()), BodyFraming::Chunked));
                 let new_body = new_body.unwrap_or_default();
                 let body_out = if chunked {
-                    one_chunk(&new_body, &body.trailers)
+                    rechunk_single(&new_body, &body.trailers)
                 } else {
                     new_body
                 };
@@ -975,24 +1218,18 @@ impl Relay {
                 // does not fit the edited head's own framing: either way
                 // the client's next response would start mid-stream.
                 let close = edited.as_ref().is_none_or(|h| {
-                    framing_fields(h) != framing_fields(resp_head)
+                    framing_fields(h) != framing_fields(&shown)
                         || !frames_exactly(h, body_out.len())
                 });
-                let mut diffs = Vec::new();
-                if new_head != resp_head.bytes() {
-                    diffs.push(edit_diff(resp_head.bytes().clone(), new_head.clone()));
+                if new_head != shown.bytes() {
+                    diffs.push(edit_diff(shown.bytes().clone(), new_head.clone(), 0));
                 }
-                if body_out != body.wire {
-                    diffs.push(edit_diff(body.wire.clone(), body_out.clone()));
+                if body_out != wire {
+                    diffs.push(edit_diff(wire.clone(), body_out.clone(), new_head.len()));
                 }
-                (new_head, body_out, diffs, close)
+                (new_head, body_out, close)
             }
-            _ => (
-                resp_head.bytes().clone(),
-                body.wire.clone(),
-                Vec::new(),
-                false,
-            ),
+            _ => (shown.bytes().clone(), wire, false),
         };
         if let Err(fail) = self.resp_pump.send(client, &head_out).await {
             return RespHold::Failed(fail);
@@ -1087,6 +1324,14 @@ impl Relay {
             PairVerdict::Empty => ScopeState::Empty,
             PairVerdict::HostMismatch => ScopeState::HostMismatch,
         }
+    }
+
+    /// Counts a body buffered (its budget reserved) for the body rules.
+    fn count_rules_buffer(&self) {
+        self.shared
+            .counters
+            .rules_buffer_reservations
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts and records `draft`.
@@ -1446,17 +1691,6 @@ fn parse_response_head(
     }
 }
 
-/// `data` as one chunk, then the terminating chunk, `trailers` (field
-/// lines, byte-exact) and the final empty line.
-fn one_chunk(data: &[u8], trailers: &[u8]) -> Bytes {
-    let mut out = BytesMut::with_capacity(data.len() + trailers.len() + 32);
-    BodyEncoder::chunked().chunk(data, None, &mut out);
-    out.extend_from_slice(b"0\r\n");
-    out.extend_from_slice(trailers);
-    out.extend_from_slice(b"\r\n");
-    out.freeze()
-}
-
 /// Whether `head` delimits a body of exactly `len` bytes on a kept-alive
 /// connection: no body and `len` 0, or a `Content-Length` of `len`. A
 /// chunked head always does (the body is sent as one chunk for it); an
@@ -1493,16 +1727,71 @@ fn framing_fields(msg: &RawMessage) -> Vec<(Vec<u8>, &[u8])> {
 }
 
 /// An operator's whole-part replacement, as a response diff: `before` (the
-/// upstream bytes) becomes `after` (what the client got).
-fn edit_diff(before: Bytes, after: Bytes) -> Diff {
-    let len = u32::try_from(after.len()).unwrap_or(u32::MAX);
+/// bytes held) becomes `after` (what the client got), at offset `at` of the
+/// output (0 for the head, the edited head's length for the body).
+fn edit_diff(before: Bytes, after: Bytes, at: usize) -> Diff {
+    whole_diff(before, after, at, ChangeReason::InterceptEdit)
+}
+
+/// One `Replace` of `before` by `after` at offset `at` of the output.
+fn whole_diff(before: Bytes, after: Bytes, at: usize, reason: ChangeReason) -> Diff {
+    let to = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
     Diff::new(
         ChangeOp::Replace,
-        Span::new(0, len),
+        Span::new(to(at), to(at.saturating_add(after.len()))),
         before,
         after,
-        ChangeReason::InterceptEdit,
+        reason,
     )
+}
+
+/// A response body rewritten by the body rules (`out`), framed for the
+/// client after `head`: the head to send (its `Content-Length` fixed up),
+/// the wire bytes, the payload, and the diffs from the upstream wire bytes,
+/// after `head`'s own. A chunked body becomes one chunk with the original
+/// trailers, recorded as one whole-body replace attributed to the first
+/// rule that hit (D5). `None` when the fix-up does not re-parse: the rules'
+/// result is discarded (fail-open).
+fn reframe_body(
+    head: &RawMessage,
+    body: &BufferedBody,
+    out: BodyOut,
+    cfg: &ParserConfig,
+    ctx: ResponseContext,
+) -> Option<(RawMessage, Bytes, Bytes, Vec<Diff>)> {
+    let head_len = head.bytes().len();
+    match body.framing {
+        Framing::Chunked => {
+            let reason = out.changes.first()?.reason().clone();
+            let wire = rechunk_single(&out.body, &body.trailers);
+            let diff = whole_diff(body.wire.clone(), wire.clone(), head_len, reason);
+            Some((head.clone(), wire, out.body, vec![diff]))
+        }
+        Framing::Length(_) => {
+            let whole = head.clone().with_inline_body(out.body.clone());
+            let fix = content_length_fixup(&whole, cfg, Some(ctx)).ok()?;
+            let mut diffs: Vec<Diff> = offset_changes(out.changes, head_len)
+                .iter()
+                .map(Diff::from)
+                .collect();
+            let head = match fix {
+                Some(fixed) => {
+                    diffs.extend(fixed.changes.iter().map(Diff::from));
+                    fixed.message
+                }
+                None => head.clone(),
+            };
+            Some((head, out.body.clone(), out.body, diffs))
+        }
+        Framing::UntilClose => {
+            let diffs = offset_changes(out.changes, head_len)
+                .iter()
+                .map(Diff::from)
+                .collect();
+            Some((head.clone(), out.body.clone(), out.body, diffs))
+        }
+        Framing::None => None,
+    }
 }
 
 /// `"{what}"` for the idle clock, `"total"` for the deadline.

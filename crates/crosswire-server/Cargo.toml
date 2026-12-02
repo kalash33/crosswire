@@ -46,6 +46,7 @@ rust-embed = { version = "8.5.0", features = ["debug-embed"] }
 mime_guess = "2.0.5"
 
 [dev-dependencies]
+crosswire-rules = { path = "../crosswire-rules" }
 tempfile = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }

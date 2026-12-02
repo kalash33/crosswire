@@ -1,12 +1,13 @@
 //! Helpers for the loopback REST + WebSocket API listener that `serve`
-//! composes alongside the proxy: binding it, loading the persisted scope and
-//! intercept rules, and delivering the one-time bootstrap token out of band.
+//! composes alongside the proxy: binding it, loading the persisted scope,
+//! intercept rules and match-and-replace rules, and delivering the one-time
+//! bootstrap token out of band.
 
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use crosswire_api::RulesDto;
+use crosswire_api::{RulesDto, RulesState, SETTING_MATCH_REPLACE};
 use crosswire_proxy::InterceptRules;
 use crosswire_scope::Scope;
 use crosswire_store::Control;
@@ -77,6 +78,18 @@ pub(crate) fn load_intercept_rules(control: &Control) -> Result<InterceptRules, 
             Ok(InterceptRules::default())
         }
     }
+}
+
+/// Loads the persisted match-and-replace rules (the `match_replace`
+/// setting). Nothing stored gives an empty set with the master switch off; a
+/// value that does not parse or compile gives the same empty set plus a load
+/// error that `GET /api/v1/rules` reports, and the stored value is kept as is
+/// (a warning naming neither the value nor the rules is logged).
+pub(crate) fn load_rules(control: &Control) -> Result<RulesState, CliError> {
+    let raw = control
+        .setting_get(SETTING_MATCH_REPLACE)
+        .map_err(|e| CliError::runtime("reading the stored match-and-replace rules", e))?;
+    Ok(RulesState::load(raw.as_deref()))
 }
 
 /// Binds the API listener. A non-loopback bind prints a warning to stderr and

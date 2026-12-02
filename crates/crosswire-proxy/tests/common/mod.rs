@@ -15,6 +15,7 @@ use crosswire_client::{DestinationGate, RustlsBackend, Transport};
 use crosswire_model::{Exchange, ExchangeSink, Marker, SinkError};
 use crosswire_proxy::{
     Counters, Handler, NoopHandler, Proxy, ProxyConfig, ProxyDeps, ProxyLimits, ResolveOverride,
+    RulesHandle,
 };
 use crosswire_scope::{Compiled, Scope};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -137,6 +138,25 @@ pub fn deps_scoped(
     wiring: &UpstreamWiring,
     scope: Arc<RwLock<Compiled>>,
 ) -> ProxyDeps {
+    deps_ruled(
+        ca,
+        sink,
+        handler,
+        wiring,
+        scope,
+        Arc::new(RulesHandle::empty()),
+    )
+}
+
+/// As [`deps_scoped`], with an explicit match-and-replace rules handle.
+pub fn deps_ruled(
+    ca: &Arc<Ca>,
+    sink: Arc<dyn ExchangeSink>,
+    handler: Arc<dyn Handler>,
+    wiring: &UpstreamWiring,
+    scope: Arc<RwLock<Compiled>>,
+    rules: Arc<RulesHandle>,
+) -> ProxyDeps {
     let issuer = Arc::new(LeafIssuer::new(Arc::clone(ca), IssuerLimits::default()));
     let backend = Arc::new(RustlsBackend::with_extra_roots(wiring.extra_roots.clone()));
     let mut gate = DestinationGate::new(Vec::new());
@@ -166,6 +186,7 @@ pub fn deps_scoped(
         sink,
         handler,
         scope,
+        rules,
     }
 }
 
@@ -188,7 +209,7 @@ impl ProxyHarness {
     ) -> ProxyHarness {
         let sink = Arc::new(TestSink::default());
         let external: Arc<dyn ExchangeSink> = Arc::clone(&sink) as Arc<dyn ExchangeSink>;
-        ProxyHarness::start_inner(cfg, handler, wiring, sink, external, empty_scope()).await
+        ProxyHarness::start_inner(cfg, handler, wiring, sink, external, empty_scope(), None).await
     }
 
     /// As [`start_wired`](Self::start_wired), with an explicit shared scope
@@ -201,7 +222,21 @@ impl ProxyHarness {
     ) -> ProxyHarness {
         let sink = Arc::new(TestSink::default());
         let external: Arc<dyn ExchangeSink> = Arc::clone(&sink) as Arc<dyn ExchangeSink>;
-        ProxyHarness::start_inner(cfg, handler, wiring, sink, external, scope).await
+        ProxyHarness::start_inner(cfg, handler, wiring, sink, external, scope, None).await
+    }
+
+    /// As [`start_scoped`](Self::start_scoped), with a match-and-replace
+    /// rules handle (shared with the test, which may swap sets into it).
+    pub async fn start_ruled(
+        cfg: ProxyConfig,
+        handler: Arc<dyn Handler>,
+        wiring: UpstreamWiring,
+        scope: Arc<RwLock<Compiled>>,
+        rules: Arc<RulesHandle>,
+    ) -> ProxyHarness {
+        let sink = Arc::new(TestSink::default());
+        let external: Arc<dyn ExchangeSink> = Arc::clone(&sink) as Arc<dyn ExchangeSink>;
+        ProxyHarness::start_inner(cfg, handler, wiring, sink, external, scope, Some(rules)).await
     }
 
     /// Binds and runs a proxy that records into `sink` (a real store, or a
@@ -219,6 +254,7 @@ impl ProxyHarness {
             unused,
             sink,
             empty_scope(),
+            None,
         )
         .await
     }
@@ -230,11 +266,16 @@ impl ProxyHarness {
         sink: Arc<TestSink>,
         external: Arc<dyn ExchangeSink>,
         scope: Arc<RwLock<Compiled>>,
+        rules: Option<Arc<RulesHandle>>,
     ) -> ProxyHarness {
         let ca = Arc::new(Ca::generate("proxy-test").unwrap());
-        let proxy = Proxy::bind(cfg, deps_scoped(&ca, external, handler, &wiring, scope))
-            .await
-            .unwrap();
+        let rules = rules.unwrap_or_else(|| Arc::new(RulesHandle::empty()));
+        let proxy = Proxy::bind(
+            cfg,
+            deps_ruled(&ca, external, handler, &wiring, scope, rules),
+        )
+        .await
+        .unwrap();
         let addr = proxy.local_addr();
         let counters = proxy.counters();
         let (tx, rx) = watch::channel(false);

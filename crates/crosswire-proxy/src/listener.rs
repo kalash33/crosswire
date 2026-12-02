@@ -23,7 +23,7 @@ use crate::front::{self, FirstRequest};
 use crate::record::{Recorder, RecorderThread};
 use crate::rejections::RejectionTracker;
 use crate::{generated, info_page, Counters, Handler, ProxyConfig, ProxyError};
-use crate::{mitm, relay};
+use crate::{mitm, relay, RulesHandle};
 
 /// How long [`Proxy::run`] waits for live connections after shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -59,6 +59,10 @@ pub struct ProxyDeps {
     /// scope verdict (and so history can be filtered by scope). Default an
     /// empty compiled scope (everything `Empty`).
     pub scope: Arc<RwLock<Compiled>>,
+    /// The match-and-replace rules, read once per exchange. A handle with
+    /// the master switch off ([`RulesHandle::empty`]) leaves every exchange
+    /// on the fast path.
+    pub rules: Arc<RulesHandle>,
     /// Test-only wiring: maps a requested host to a fixed address before
     /// the upstream connection, so tests can reach in-process servers under
     /// made-up names. The host is replaced by the address; the SNI and

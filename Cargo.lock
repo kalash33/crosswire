@@ -485,6 +485,7 @@ dependencies = [
  "crosswire-h1",
  "crosswire-model",
  "crosswire-proxy",
+ "crosswire-rules",
  "crosswire-scope",
  "crosswire-store",
  "crosswire-tools",
@@ -583,6 +584,7 @@ dependencies = [
  "crosswire-core",
  "crosswire-h1",
  "crosswire-model",
+ "crosswire-rules",
  "crosswire-scope",
  "crosswire-store",
  "lru",
@@ -607,8 +609,12 @@ dependencies = [
  "bytes",
  "crosswire-ca",
  "crosswire-client",
+ "crosswire-core",
  "crosswire-h1",
  "crosswire-model",
+ "crosswire-proxy",
+ "crosswire-rules",
+ "crosswire-scope",
  "crosswire-store",
  "crosswire-tools",
  "rustls",
@@ -617,6 +623,22 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "ulid 3.0.0",
+]
+
+[[package]]
+name = "crosswire-rules"
+version = "0.1.2"
+dependencies = [
+ "bytes",
+ "criterion",
+ "crosswire-core",
+ "crosswire-h1",
+ "crosswire-model",
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
  "ulid 3.0.0",
 ]
 
@@ -644,6 +666,7 @@ dependencies = [
  "crosswire-client",
  "crosswire-model",
  "crosswire-proxy",
+ "crosswire-rules",
  "crosswire-scope",
  "crosswire-store",
  "crosswire-tools",

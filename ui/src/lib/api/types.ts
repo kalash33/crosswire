@@ -14,6 +14,13 @@ export const MIRRORED_SCHEMAS = [
   'ImportBody',
   'PatchBody',
   'ProjectInfo',
+  'RuleDto',
+  'RuleMatchDto',
+  'RuleTestBody',
+  'RuleTestReport',
+  'RuleTestResult',
+  'RuleTestSource',
+  'RulesDocDto',
   'RulesDto',
   'SendBody',
   'SendOutcomeDto',
@@ -87,6 +94,101 @@ export interface PatchBody {
   tags?: string[] | null;
 }
 
+/** One match-and-replace rule (`PUT /rules`). */
+export interface RuleDto {
+  /** `in-scope` (default) or `all`. */
+  applies_to?: string;
+  /** Free-form note, at most 1 KiB. */
+  comment?: string;
+  enabled?: boolean;
+  /** A ULID, stable across edits. */
+  id: string;
+  match: RuleMatchDto;
+  /** Display name, at most 128 bytes. */
+  name?: string;
+  /** Replacement template (`$$`, `$N`, `${N}`). */
+  replace?: string;
+  /** `request-first-line`, `request-header`, `request-body`, `response-first-line`, `response-header` or `response-body`. */
+  target: string;
+}
+
+/** The `match` part of a match-and-replace rule. */
+export interface RuleMatchDto {
+  case_insensitive?: boolean;
+  /** `literal` or `regex`. */
+  type: string;
+  /** The literal text or the regex pattern, at most 4 KiB. */
+  pattern?: string;
+}
+
+/** The `POST /rules/test` body: run a draft or the live set on one message. */
+export interface RuleTestBody {
+  /** Run disabled rules too. */
+  include_disabled?: boolean;
+  /** Run only these rule ids (default: every enabled rule of the set). */
+  only?: string[] | null;
+  /** An unsaved draft; omitted, the live set runs. */
+  rules?: RulesDocDto | null;
+  /** `in`, `out`, `empty` or `host-mismatch` (default: the exchange's, or `in`). */
+  scope_state?: string | null;
+  source: RuleTestSource;
+}
+
+/** Where a rule-test message comes from: one side of an exchange, or raw bytes. */
+export type RuleTestSource =
+  | {
+      /** The exchange id. */
+      exchange: string;
+      /** `request` or `response`. */
+      side: string;
+    }
+  | {
+      /** `request` or `response`. */
+      kind: string;
+      /** For a response, the method of the request it answers (default `GET`). */
+      method?: string | null;
+      /** The message bytes (head and body as framed), base64, at most 4 MiB decoded. */
+      raw: string;
+    };
+
+/** One rule's part in a rule-test preview. */
+export interface RuleTestReport {
+  /** For `skipped`, why (`too-large`, `encoded`, ...); for `failed`, what broke. */
+  detail?: string | null;
+  /** Replacements made (`applied` only). */
+  hits: number;
+  id: string;
+  /** `applied`, `no-match`, `skipped`, `failed` or `capped`. */
+  outcome: string;
+}
+
+/** What a rule-test preview produced; nothing was sent or recorded. */
+export interface RuleTestResult {
+  /** At most the first 10,000 changes. */
+  changes: ChangeDto[];
+  /** `changes` was cut at 10,000; `output` and `per_rule` are complete. */
+  changes_truncated: boolean;
+  /** Time spent applying the rules, microseconds. */
+  elapsed_us: number;
+  /** The message after every stage and fix-up, base64. */
+  output: string;
+  per_rule: RuleTestReport[];
+  /** The input was not the whole message (over the 4 MiB cap, or a cut capture). */
+  truncated_input: boolean;
+}
+
+/** The match-and-replace rules document (`PUT /rules` body). */
+export interface RulesDocDto {
+  /** The master switch. */
+  enabled?: boolean;
+  /** `crosswire.match-replace`. */
+  format?: string | null;
+  /** The rules, in application order. */
+  rules?: RuleDto[];
+  /** Document version; only `1`. */
+  version: number;
+}
+
 /** The intercept rules, over the wire. */
 export interface RulesDto {
   /** Hold every response that is not skipped, not only those asked for with `intercept_response`. Defaults to `false`. */
@@ -134,8 +236,9 @@ export interface SessionResponse {
 }
 
 /**
- * One recorded edit from a repeater send (`SendOutcomeDto.changes`), from
- * `routes/repeater.rs`. The codes are the frozen core serde codes.
+ * One recorded edit from a repeater send (`SendOutcomeDto.changes`) or a
+ * rule-test preview (`RuleTestResult.changes`), from `routes/repeater.rs`.
+ * The codes are the frozen core serde codes.
  */
 export interface ChangeDto {
   /** `insert`, `delete`, `replace` or `unknown`. */

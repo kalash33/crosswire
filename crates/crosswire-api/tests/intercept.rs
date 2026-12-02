@@ -49,6 +49,7 @@ async fn start_proxy(app: &TestApp, upstream: &Upstream) -> (SocketAddr, watch::
         sink: app.store.sink() as Arc<dyn ExchangeSink>,
         handler: Arc::clone(&app.intercept) as Arc<dyn Handler>,
         scope: Arc::clone(&app.scope),
+        rules: Arc::new(crosswire_proxy::RulesHandle::empty()),
     };
     let proxy = Proxy::bind(ProxyConfig::new("127.0.0.1:0".parse().unwrap()), deps)
         .await

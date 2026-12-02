@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use crosswire_core::{ChangeOp, ChangeReason, Span};
 use crosswire_h1::{Parser, ParserConfig, Progress, RawMessage};
 use crosswire_model::{
-    ConnectionInfo, Exchange, ExchangeSink, Marker, MarkerKind, Message, SinkError,
+    ConnectionInfo, Diff, Exchange, ExchangeSink, Marker, MarkerKind, Message, SinkError,
 };
 
 use crate::capture::Reservation;
@@ -198,7 +200,7 @@ impl Recorder {
         let mut req_diags = req_head.diagnostics().to_vec();
         req_diags.extend(req_body_diags);
         let request = Message::http1_raw(&req_head, req_body.body(), info.clone())
-            .with_diffs(diffs)
+            .with_diffs(cap_diffs(diffs))
             .with_diagnostics(req_diags);
         let mut exchange = Exchange::new(request);
         let response = match (generated, resp_head) {
@@ -210,7 +212,7 @@ impl Recorder {
                 diags.extend(resp_body_diags);
                 Some(
                     Message::http1_raw(&head, resp_body.body(), info)
-                        .with_diffs(resp_diffs)
+                        .with_diffs(cap_diffs(resp_diffs))
                         .with_diagnostics(diags)
                         .with_interim(interim),
                 )
@@ -320,6 +322,33 @@ impl Out {
             tracing::warn!(error = %e, what, sink_full, "sink refused a record; further refusals are not logged for 10 s");
         }
     }
+}
+
+/// The most `before` + `after` bytes one message's diffs keep (D8): diffs
+/// are stored inline in the exchange row, not in packs.
+const DIFF_CAP: usize = 1024 * 1024;
+
+/// `diffs` up to [`DIFF_CAP`] bytes: from the first diff that would pass it,
+/// the rest is replaced by one `custom: "diffs-truncated"` change with empty
+/// bytes, so a reader knows the client-side bytes are not fully
+/// recoverable.
+fn cap_diffs(mut diffs: Vec<Diff>) -> Vec<Diff> {
+    let mut total = 0usize;
+    let over = diffs.iter().position(|d| {
+        total = total.saturating_add(d.before().len() + d.after().len());
+        total > DIFF_CAP
+    });
+    if let Some(at) = over {
+        diffs.truncate(at);
+        diffs.push(Diff::new(
+            ChangeOp::Replace,
+            Span::new(0, 0),
+            Bytes::new(),
+            Bytes::new(),
+            ChangeReason::Custom("diffs-truncated".into()),
+        ));
+    }
+    diffs
 }
 
 pub(crate) fn reparse(cfg: &ParserConfig, head: &[u8]) -> Option<RawMessage> {
@@ -534,5 +563,36 @@ mod tests {
         assert!(gate.should_log(t0 + Duration::from_secs(10)));
         assert!(!gate.should_log(t0 + Duration::from_secs(15)));
         assert!(gate.should_log(t0 + Duration::from_secs(20)));
+    }
+
+    fn diff(len: usize) -> Diff {
+        Diff::new(
+            ChangeOp::Replace,
+            Span::new(0, 0),
+            Bytes::from(vec![b'a'; len]),
+            Bytes::new(),
+            ChangeReason::InterceptEdit,
+        )
+    }
+
+    #[test]
+    fn diffs_within_the_cap_are_kept() {
+        let kept = cap_diffs(vec![diff(DIFF_CAP / 2), diff(DIFF_CAP / 2)]);
+        assert_eq!(kept.len(), 2);
+        assert!(kept
+            .iter()
+            .all(|d| d.reason() == &ChangeReason::InterceptEdit));
+    }
+
+    #[test]
+    fn diffs_past_the_cap_end_in_one_marker() {
+        let kept = cap_diffs(vec![diff(10), diff(DIFF_CAP), diff(10)]);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[0].before().len(), 10);
+        assert_eq!(
+            kept[1].reason(),
+            &ChangeReason::Custom("diffs-truncated".into())
+        );
+        assert!(kept[1].before().is_empty() && kept[1].after().is_empty());
     }
 }

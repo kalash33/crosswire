@@ -18,6 +18,7 @@ crosswire-model = { path = "../crosswire-model" }
 crosswire-client = { path = "../crosswire-client" }
 crosswire-ca = { path = "../crosswire-ca" }
 crosswire-scope = { path = "../crosswire-scope" }
+crosswire-rules = { path = "../crosswire-rules" }
 tokio = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }

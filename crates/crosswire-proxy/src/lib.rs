@@ -18,6 +18,7 @@ mod record;
 mod rejections;
 mod relay;
 mod rewrite;
+mod rules;
 mod sni;
 mod tunnel;
 
@@ -38,4 +39,5 @@ pub use limits::{ProxyLimits, ProxyLimitsBuilder};
 #[doc(hidden)]
 pub use listener::ResolveOverride;
 pub use listener::{Proxy, ProxyDeps};
+pub use rules::RulesHandle;
 pub use sni::{parse_sni, SniError};

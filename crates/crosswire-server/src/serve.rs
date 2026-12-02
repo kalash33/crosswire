@@ -217,6 +217,11 @@ async fn serve_with_store(
         store.sink(),
     ));
 
+    // The match-and-replace rules `PUT /rules` last persisted (none, with a
+    // load error the API reports, when the stored value does not load). The
+    // proxy and the API share this one state, so a swap reaches the relay.
+    let rules = Arc::new(api_cmd::load_rules(&control)?);
+
     let deps = ProxyDeps {
         issuer: Arc::new(LeafIssuer::new(Arc::clone(&ca), IssuerLimits::default())),
         ca_der: ca.cert_der(),
@@ -229,6 +234,7 @@ async fn serve_with_store(
         sink: store.sink(),
         handler: Arc::clone(&intercept) as Arc<dyn Handler>,
         scope: Arc::clone(&scope),
+        rules: rules.handle(),
         resolve_override: None,
     };
     let proxy = Proxy::from_listener(cfg, listener, deps)
@@ -284,7 +290,8 @@ async fn serve_with_store(
         api_port,
         &api_config,
     )
-    .map_err(|e| CliError::runtime("building the API state", e))?;
+    .map_err(|e| CliError::runtime("building the API state", e))?
+    .with_rules(rules);
 
     // Mint the single-use bootstrap token once and deliver it out of band.
     let token = bootstrap_token(&state);

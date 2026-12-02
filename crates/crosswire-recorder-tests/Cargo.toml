@@ -24,6 +24,10 @@ ulid = { workspace = true }
 [dev-dependencies]
 crosswire-store = { path = "../crosswire-store" }
 crosswire-ca = { path = "../crosswire-ca" }
+crosswire-core = { path = "../crosswire-core" }
+crosswire-proxy = { path = "../crosswire-proxy" }
+crosswire-rules = { path = "../crosswire-rules" }
+crosswire-scope = { path = "../crosswire-scope" }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

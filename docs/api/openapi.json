@@ -755,6 +755,103 @@
         }
       }
     },
+    "/api/v1/rules": {
+      "get": {
+        "summary": "Returns the rule set, the per-rule counters (enabled rules only; they\nrestart at zero whenever the set is recompiled) and `load_error` when the\nstored value could not be loaded at start.",
+        "operationId": "get_rules",
+        "responses": {
+          "200": {
+            "description": "The rules document plus `stats` (counters per enabled rule id) and, when the stored value did not load, `load_error`"
+          }
+        }
+      },
+      "put": {
+        "summary": "Replaces the rule set (and its master switch). The document is validated\nand compiled first; any problem is `422 rules_invalid` with every error\nlisted in `error.errors`, and leaves the live set, the stored value and\nthe event stream untouched.",
+        "operationId": "put_rules",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RulesDocDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The rules were replaced"
+          },
+          "422": {
+            "description": "`rules_invalid`: the document is malformed or a rule does not validate; `error.errors` lists `{rule_id?, field, code, message}`"
+          }
+        }
+      }
+    },
+    "/api/v1/rules/enabled": {
+      "put": {
+        "summary": "Turns the master switch on or off, keeping the rules. Refused with\n`409 rules_load_error` while the stored value could not be loaded, so the\nswitch cannot overwrite rules that are only unreadable.",
+        "operationId": "put_rules_enabled",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnabledBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The master switch was changed"
+          },
+          "409": {
+            "description": "`rules_load_error`: the stored rules did not load; replace them with `PUT /rules` first"
+          }
+        }
+      }
+    },
+    "/api/v1/rules/test": {
+      "post": {
+        "summary": "Runs a rule set (a draft, or the live one) on one message, exactly as\nthe relay would, and returns the result. It sends nothing, records\nnothing and leaves the live counters alone (the set is compiled afresh\nfor the run). The work, including reading a stored body, runs on the\nblocking pool. A read scope suffices (D17).",
+        "operationId": "test_rules",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuleTestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleTestResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`bad_source`, `bad_scope_state` or `unknown_rule`: the request is malformed"
+          },
+          "404": {
+            "description": "`not_found` / `no_response`: no such exchange or side"
+          },
+          "413": {
+            "description": "`input_too_large`: raw input over 4 MiB"
+          },
+          "422": {
+            "description": "`rules_invalid`: the draft does not validate; `bad_message`: the input is not an HTTP/1 message"
+          }
+        }
+      }
+    },
     "/api/v1/scope": {
       "get": {
         "summary": "Returns the current scope source document, plus `enforce_strict` (whether\nstrict scope enforcement is on).",
@@ -1050,14 +1147,14 @@
       },
       "EnabledBody": {
         "type": "object",
-        "description": "The `PUT /intercept/enabled` body.",
+        "description": "The `PUT /settings/enforce_scope_strictly` body.",
         "required": [
           "enabled"
         ],
         "properties": {
           "enabled": {
             "type": "boolean",
-            "description": "Whether intercept is on."
+            "description": "Whether the setting is on."
           }
         }
       },
@@ -1184,6 +1281,274 @@
           "path": {
             "type": "string",
             "description": "The project directory's absolute path."
+          }
+        }
+      },
+      "RuleDto": {
+        "type": "object",
+        "description": "One match-and-replace rule.",
+        "required": [
+          "id",
+          "target",
+          "match"
+        ],
+        "properties": {
+          "applies_to": {
+            "type": "string",
+            "description": "`in-scope` (default) or `all`."
+          },
+          "comment": {
+            "type": "string",
+            "description": "A free-form note, at most 1 KiB (default empty)."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the rule runs (default `false`)."
+          },
+          "id": {
+            "type": "string",
+            "description": "A ULID, stable across edits; recorded changes name it."
+          },
+          "match": {
+            "$ref": "#/components/schemas/RuleMatchDto",
+            "description": "What the rule looks for."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name, at most 128 bytes (default empty)."
+          },
+          "replace": {
+            "type": "string",
+            "description": "The replacement template (`$$`, `$N`, `${N}`; default empty)."
+          },
+          "target": {
+            "type": "string",
+            "description": "`request-first-line`, `request-header`, `request-body`,\n`response-first-line`, `response-header` or `response-body`. Another\ncode is kept but the rule must stay disabled."
+          }
+        }
+      },
+      "RuleMatchDto": {
+        "type": "object",
+        "description": "The `match` part of a rule.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "case_insensitive": {
+            "type": "boolean",
+            "description": "Match without case (default `false`)."
+          },
+          "pattern": {
+            "type": "string",
+            "description": "The literal text or the regex pattern (at most 4 KiB)."
+          },
+          "type": {
+            "type": "string",
+            "description": "`literal` or `regex`. Another code is kept but the rule must stay\ndisabled."
+          }
+        }
+      },
+      "RuleTestBody": {
+        "type": "object",
+        "description": "The `POST /rules/test` body.",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "include_disabled": {
+            "type": "boolean",
+            "description": "Run disabled rules too (default `false`)."
+          },
+          "only": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Run only these rule ids (default: every enabled rule of the set)."
+          },
+          "rules": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RulesDocDto",
+                "description": "An unsaved draft (a rules document); omitted, the live set runs."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The scope verdict the rules see: `in`, `out`, `empty` or\n`host-mismatch` (default: the exchange's, or `in` for raw input)."
+          },
+          "source": {
+            "$ref": "#/components/schemas/RuleTestSource",
+            "description": "The message to run on."
+          }
+        }
+      },
+      "RuleTestReport": {
+        "type": "object",
+        "description": "One rule's part in a preview.",
+        "required": [
+          "id",
+          "outcome",
+          "hits"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `skipped`, why (`too-large`, `encoded`, `streaming`,\n`expect-continue`, `budget`); for `failed`, what broke."
+          },
+          "hits": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Replacements made (`applied` only; else 0).",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The rule id."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`applied`, `no-match`, `skipped`, `failed` or `capped`."
+          }
+        }
+      },
+      "RuleTestResult": {
+        "type": "object",
+        "description": "What a rule-test preview produced. Nothing was sent or recorded.",
+        "required": [
+          "output",
+          "changes",
+          "per_rule",
+          "elapsed_us",
+          "truncated_input",
+          "changes_truncated"
+        ],
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChangeDto"
+            },
+            "description": "The changes, in application order, as the history records them."
+          },
+          "changes_truncated": {
+            "type": "boolean",
+            "description": "`changes` stops at the first 10,000 changes; `output` and `per_rule`\nare still complete."
+          },
+          "elapsed_us": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Time spent applying the rules, microseconds.",
+            "minimum": 0
+          },
+          "output": {
+            "type": "string",
+            "description": "The message after every stage and fix-up (head and body as framed),\nbase64."
+          },
+          "per_rule": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleTestReport"
+            },
+            "description": "What each rule that ran did, head rules first."
+          },
+          "truncated_input": {
+            "type": "boolean",
+            "description": "The input is not the whole message: the stored body was over the\n4 MiB test cap, or its capture was cut. Body rules were then\nreported `skipped` (`too-large`) and the body passed through."
+          }
+        }
+      },
+      "RuleTestSource": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "One side of a recorded exchange, as recorded (a request's recorded\nbytes are what went upstream). A stored body is read up to 4 MiB.",
+            "required": [
+              "exchange",
+              "side"
+            ],
+            "properties": {
+              "exchange": {
+                "type": "string",
+                "description": "The exchange id."
+              },
+              "side": {
+                "type": "string",
+                "description": "`request` or `response`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A message given in full.",
+            "required": [
+              "raw",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "description": "`request` or `response`."
+              },
+              "method": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "For a response, the method of the request it answers (default\n`GET`; `HEAD` means no body)."
+              },
+              "raw": {
+                "type": "string",
+                "description": "The message bytes (head and body as framed), base64, at most\n4 MiB decoded."
+              }
+            }
+          }
+        ],
+        "description": "Where a preview's message comes from: a recorded exchange, or raw bytes."
+      },
+      "RulesDocDto": {
+        "type": "object",
+        "description": "A rules document (spec §4.2): the `PUT /rules` body, the document part of\n`GET /rules`, and the project's `match_replace` setting.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "The master switch (default `false`)."
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`crosswire.match-replace`; may be omitted on the way in."
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleDto"
+            },
+            "description": "The rules, in application order."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The document version; only `1` is accepted.",
+            "minimum": 0
           }
         }
       },
