@@ -661,6 +661,7 @@ async fn test_on_exchange_request_and_response() {
         b"GET /a HTTP/1.1\r\nHost: a.test\r\nX-Role: admin\r\n\r\n"
     );
     assert_eq!(v["truncated_input"], false);
+    assert_eq!(v["changes_truncated"], false);
     assert!(v["elapsed_us"].is_u64(), "{v}");
     let changes = v["changes"].as_array().unwrap();
     assert_eq!(changes.len(), 1, "{v}");
@@ -806,6 +807,30 @@ async fn test_on_raw() {
     )
     .await;
     assert_eq!(resp.status, 400, "{}", resp.body_string());
+
+    // The change list stops at 10,000 (two rules of 6,000 hits each); the
+    // output is still complete.
+    let mut many = b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 12000\r\n\r\n".to_vec();
+    many.extend(b"ab".repeat(6000));
+    let draft = doc(
+        true,
+        vec![
+            rule(ID_A, true, "request-body", "literal", "a", "c"),
+            rule(ID_B, true, "request-body", "literal", "b", "d"),
+        ],
+    );
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "raw": B64.encode(&many), "kind": "request" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    let v = resp.json();
+    assert_eq!(v["changes"].as_array().unwrap().len(), 10_000);
+    assert_eq!(v["changes_truncated"], true);
+    assert!(output(&v).ends_with(&b"cd".repeat(6000)));
+    assert_eq!(per_rule(&v, ID_B)["hits"], 6000);
 
     // Raw input over 4 MiB is refused before anything runs.
     let mut big = b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4194304\r\n\r\n".to_vec();

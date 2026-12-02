@@ -1433,7 +1433,8 @@
           "changes",
           "per_rule",
           "elapsed_us",
-          "truncated_input"
+          "truncated_input",
+          "changes_truncated"
         ],
         "properties": {
           "changes": {
@@ -1442,6 +1443,10 @@
               "$ref": "#/components/schemas/ChangeDto"
             },
             "description": "The changes, in application order, as the history records them."
+          },
+          "changes_truncated": {
+            "type": "boolean",
+            "description": "`changes` stops at the first 10,000 changes; `output` and `per_rule`\nare still complete."
           },
           "elapsed_us": {
             "type": "integer",

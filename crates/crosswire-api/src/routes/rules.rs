@@ -30,7 +30,7 @@ use crosswire_rules::{
 use crosswire_store::{BodySide, Store};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 use utoipa::ToSchema;
 
 use crate::app::AppState;
@@ -58,6 +58,9 @@ pub struct RulesState {
     /// Serialises the mutating routes, so the compiled set, the source
     /// document and the stored value always come from the same request.
     writer: Mutex<()>,
+    /// Bounds the rule-test previews running at once (each may compile up
+    /// to 256 regexes and hold several copies of a 4 MiB message).
+    previews: Semaphore,
     version: watch::Sender<u64>,
 }
 
@@ -79,6 +82,7 @@ impl RulesState {
             handle: Arc::new(handle),
             current: RwLock::new(Current { doc, load_error }),
             writer: Mutex::new(()),
+            previews: Semaphore::new(TEST_CONCURRENCY),
             version: watch::channel(0).0,
         }
     }
@@ -502,6 +506,12 @@ fn document_error(e: DocumentError) -> ApiError {
 /// would not rewrite either.
 pub const TEST_INPUT_MAX: usize = 4 << 20;
 
+/// The rule-test previews that run at once; later ones wait their turn.
+const TEST_CONCURRENCY: usize = 2;
+
+/// The most changes a preview returns (`changes_truncated` past it).
+pub const TEST_MAX_CHANGES: usize = 10_000;
+
 /// The request-body limit of `POST /rules/test`: 4 MiB of raw input in
 /// base64 plus room for a draft rule set.
 pub const TEST_BODY_LIMIT: usize = 8 << 20;
@@ -569,6 +579,9 @@ pub struct RuleTestResult {
     /// 4 MiB test cap, or its capture was cut. Body rules were then
     /// reported `skipped` (`too-large`) and the body passed through.
     pub truncated_input: bool,
+    /// `changes` stops at the first 10,000 changes; `output` and `per_rule`
+    /// are still complete.
+    pub changes_truncated: bool,
 }
 
 /// One rule's part in a preview.
@@ -626,6 +639,12 @@ pub async fn test_rules(
     let scope = body.scope_state.as_deref().map(parse_scope).transpose()?;
     let store = Arc::clone(&state.store);
     let source = body.source;
+    let _permit = state
+        .rules
+        .previews
+        .acquire()
+        .await
+        .map_err(|e| ApiError::internal(format!("waiting to run the preview: {e}")))?;
     tokio::task::spawn_blocking(move || run_test(&store, set, source, scope))
         .await
         .map_err(|e| ApiError::internal(format!("running the preview: {e}")))?
@@ -637,6 +656,12 @@ pub async fn test_rules(
 /// forced on: a preview always runs.
 fn narrow(set: &mut RuleSet, only: Option<&[String]>, include_disabled: bool) -> ApiResult<()> {
     if let Some(only) = only {
+        if only.len() > RuleLimits::default().max_rules {
+            return Err(ApiError::bad_request(
+                "unknown_rule",
+                "`only` lists more ids than a set can hold",
+            ));
+        }
         let mut ids = Vec::with_capacity(only.len());
         for id in only {
             let id = parse_ulid(id)?;
@@ -715,7 +740,13 @@ fn run_test(
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(RuleTestResult {
         output: B64.encode(&preview.output),
-        changes: preview.changes.iter().map(ChangeDto::from).collect(),
+        changes: preview
+            .changes
+            .iter()
+            .take(TEST_MAX_CHANGES)
+            .map(ChangeDto::from)
+            .collect(),
+        changes_truncated: preview.changes.len() > TEST_MAX_CHANGES,
         per_rule: preview
             .per_rule
             .iter()

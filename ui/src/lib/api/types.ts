@@ -164,7 +164,10 @@ export interface RuleTestReport {
 
 /** What a rule-test preview produced; nothing was sent or recorded. */
 export interface RuleTestResult {
+  /** At most the first 10,000 changes. */
   changes: ChangeDto[];
+  /** `changes` was cut at 10,000; `output` and `per_rule` are complete. */
+  changes_truncated: boolean;
   /** Time spent applying the rules, microseconds. */
   elapsed_us: number;
   /** The message after every stage and fix-up, base64. */
