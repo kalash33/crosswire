@@ -187,12 +187,43 @@ async fn rules_body_buffer_flat_rss() {
     .await;
 }
 
+/// Waits until the harness sink holds `n` recorded exchanges, then drops
+/// them (test-side memory, not the proxy's); returns how many there were.
+async fn recorded_and_dropped(h: &ProxyHarness, n: usize) -> usize {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while h.sink.exchanges.lock().unwrap().len() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the exchanges were recorded in time");
+    std::mem::take(&mut *h.sink.exchanges.lock().unwrap()).len()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rules_output_growth_flat_rss() {
     // Bodies exactly at the default 4 MiB buffer limit, two at a time, eight
     // rounds. An empty-match rule passes the 10,000-hit cap and a rule that
     // replaces short runs with 64 KiB passes the output cap: both are
     // capped and leave the body as it was, so the output never grows.
+    //
+    // What the proxy holds per exchange in flight (2 at a time):
+    //   buffered wire body (Content-Length, so the payload shares it)  4 MiB
+    //   capture of the same bytes (capture_cap 8 MiB, body is 4 MiB)    4 MiB
+    //   rule 1 scan: 10,000 one-byte expansions + 10,000 hit records   ~0.3 MiB
+    //   rule 2 scan: ~16 expansions of 64 KiB before the 5 MiB bound     ~1 MiB
+    //   (rule outputs are never built: both rules stop in the scan; no
+    //   diffs, since capped rules record none)
+    // so about 9.5 MiB per exchange, 19 MiB for two, under the 48 MiB cap
+    // shared with the other flat-RSS rows.
+    //
+    // The harness's `TestSink` is not the proxy: it keeps every recorded
+    // exchange, with its 4 MiB captured body, in a Vec for the test to read.
+    // Left alone over 16 exchanges that is 64 MiB of test-side retention
+    // (the 82 MiB growth CI measured: 64 MiB retained plus the in-flight
+    // pair). Each round therefore checks its two recordings and drops them,
+    // so the bound measures what the proxy holds, as in production, where
+    // the recorder hands each exchange to the store.
     const BODY: u64 = 4 * MIB;
     with_flat_rss(48, || async {
         let port = upstream(BODY, false).await;
@@ -217,6 +248,8 @@ async fn rules_output_growth_flat_rss() {
                 assert!(n > BODY, "the whole body arrived ({n} bytes)");
                 assert!(unmodified, "a capped rule leaves the body unchanged");
             }
+            let recorded = recorded_and_dropped(&h, 2).await;
+            assert_eq!(recorded, 2, "both exchanges of the round were recorded");
         }
         let set = rules.load();
         for id in [1, 2] {
