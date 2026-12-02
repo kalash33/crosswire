@@ -140,6 +140,18 @@ impl Template {
             .max()
     }
 
+    /// The length of [`expand`](Self::expand)'s output for one match,
+    /// computed without writing it.
+    pub fn expanded_len(&self, caps: &Captures<'_>) -> usize {
+        self.pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Literal(b) => b.len(),
+                Piece::Group(g) => caps.get(usize::from(*g)).map_or(0, |m| m.len()),
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// Appends the expansion for one match to `out`. A group that did not
     /// participate in the match, or that the pattern does not have, expands
     /// to nothing (validation refuses the latter up front).

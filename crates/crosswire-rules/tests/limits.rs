@@ -178,3 +178,52 @@ fn body_charge_flags_large_automata() {
     assert!(heavy.body_charge(Side::Request) >= 64 << 10);
     assert_eq!(heavy.body_charge(Side::Response), 0);
 }
+
+/// A template that repeats a group (`$0` 32,768 times fits the 64 KiB
+/// replacement limit) is checked against the output bound before it is
+/// expanded: one match of 1 MiB would otherwise expand to 32 GiB before
+/// any check ran. The rule is capped and leaves its input.
+#[test]
+fn group_amplification_capped_before_expansion() {
+    let amplify = "$0".repeat(32 << 10);
+    let c = set(vec![
+        re(1, Target::ResponseBody, "(?s).+", &amplify),
+        re(
+            2,
+            Target::ResponseBody,
+            "(?s)(.+)",
+            &"${1}".repeat(16 << 10),
+        ),
+    ]);
+    let body = Bytes::from(vec![b'a'; 1 << 20]);
+    let out = c.apply_body(&body, Side::Response, ScopeState::In, 4 << 20);
+    assert_eq!(out.body, body);
+    assert!(out.changes.is_empty());
+    for r in &out.per_rule {
+        assert_eq!(r.outcome, RuleOutcome::Capped, "{:?}", r.rule);
+    }
+
+    // The same on a head line: the head stage stays within its own bound.
+    let c = set(vec![re(
+        1,
+        Target::RequestHeader,
+        "^User-Agent: .+$",
+        &"$0".repeat(4 << 10),
+    )]);
+    let msg = req(b"GET / HTTP/1.1\r\nHost: a\r\nUser-Agent: curl/8.0 with a long tail\r\n\r\n");
+    let out = c.apply_head(
+        &msg,
+        Side::Request,
+        ScopeState::In,
+        &ParserConfig::default(),
+        None,
+    );
+    assert_eq!(whole(&out.message), whole(&msg));
+    assert!(out.changes.is_empty());
+    assert_ne!(
+        out.per_rule[0].outcome,
+        RuleOutcome::Applied { hits: 1 },
+        "{:?}",
+        out.per_rule
+    );
+}

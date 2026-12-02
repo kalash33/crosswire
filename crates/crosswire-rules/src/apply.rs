@@ -121,16 +121,22 @@ fn scan(
     arena: &mut Vec<u8>,
 ) -> Result<(), Over> {
     let pieces = rule.template().pieces();
-    let mut push = |at: Range<usize>, arena: &mut Vec<u8>, start: usize| -> Result<(), Over> {
+    // A replacement is admitted (hit cap, size bound) before it is written:
+    // a template may repeat a group thousands of times (`$0$0...` within
+    // the 64 KiB replacement limit), so one expansion can be far larger
+    // than the bound it would break.
+    let mut admit = |at: &Range<usize>, added: usize| -> Result<(), Over> {
         if *hits >= max_hits {
             return Err(Over::Hits);
         }
         *hits += 1;
-        let added = arena.len() - start;
         *len = (*len - at.len()).saturating_add(added);
         if *len > max_len {
             return Err(Over::Size);
         }
+        Ok(())
+    };
+    let mut record = |at: Range<usize>, arena: &mut Vec<u8>, start: usize| {
         if arena[start..] == hay[at.clone()] {
             arena.truncate(start);
         } else {
@@ -139,12 +145,19 @@ fn scan(
                 repl: start..arena.len(),
             });
         }
-        Ok(())
     };
     match rule.template().max_group() {
         // Only literal bytes, or the whole match: no capture groups needed.
         None | Some(0) => {
             for m in rule.regex().find_iter(hay) {
+                let added = pieces
+                    .iter()
+                    .map(|p| match p {
+                        Piece::Literal(b) => b.len(),
+                        Piece::Group(_) => m.len(),
+                    })
+                    .fold(0usize, usize::saturating_add);
+                admit(&m.range(), added)?;
                 let start = arena.len();
                 for p in pieces {
                     match p {
@@ -152,15 +165,16 @@ fn scan(
                         Piece::Group(_) => arena.extend_from_slice(m.as_bytes()),
                     }
                 }
-                push(m.range(), arena, start)?;
+                record(m.range(), arena, start);
             }
         }
         Some(_) => {
             for caps in rule.regex().captures_iter(hay) {
+                let at = caps.get(0).map_or(0..0, |m| m.range());
+                admit(&at, rule.template().expanded_len(&caps))?;
                 let start = arena.len();
                 rule.template().expand(&caps, arena);
-                let at = caps.get(0).map_or(0..0, |m| m.range());
-                push(at, arena, start)?;
+                record(at, arena, start);
             }
         }
     }
@@ -526,11 +540,14 @@ impl Compiled {
                     (false, true) => ChangeOp::Delete,
                     (false, false) => ChangeOp::Replace,
                 };
+                // Copies, not slices: a slice would keep the whole input
+                // and output buffers alive for as long as the diff lives
+                // (drafts, the recorder queue), uncharged to the budget.
                 Change::new(
                     op,
                     span(after.clone()),
-                    body.slice(h.at.clone()),
-                    new.slice(after),
+                    Bytes::copy_from_slice(&body[h.at.clone()]),
+                    Bytes::copy_from_slice(&new[after]),
                     why.clone(),
                 )
             })
