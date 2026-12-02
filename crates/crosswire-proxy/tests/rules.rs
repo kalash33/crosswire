@@ -1017,3 +1017,35 @@ async fn keep_alive_body_rule_serves_next_exchange() {
     assert!(contains(&got, b"ONE"));
     assert_eq!(r.stats(1).messages, 2);
 }
+
+/// A body rule with a large automaton (a counted repetition that passes
+/// the compile limits but costs O(n·m) on a matching body) runs off the
+/// reactor even on a small body: on this single-threaded runtime, which
+/// the proxy shares, another exchange completes while the slow pass is
+/// still running. Inline, the second exchange would wait for it.
+#[tokio::test]
+async fn heavy_body_rule_does_not_stall_other_exchanges() {
+    let rules = compile(true, vec![re(1, Target::ResponseBody, "a{2048}", "b")]);
+    let slow_body = "a".repeat(6 << 10);
+    let r = rig(rules, vec![ka(&slow_body), resp("ok")]).await;
+
+    let mut slow = r.open(&get_ka(r.port(), "/slow")).await;
+    let slow_task = tokio::spawn(async move {
+        read_until(&mut slow, b"\r\n\r\n").await;
+        tokio::time::Instant::now()
+    });
+    // Wait until the slow body is buffered, so its pass has started.
+    let counters = Arc::clone(&r.h.counters);
+    wait_for("the slow body buffered", move || {
+        counters.rules_buffer_reservations.load(Ordering::Relaxed) >= 1
+    })
+    .await;
+    let fast = r.send(&get(r.port(), "/fast")).await;
+    let fast_done = tokio::time::Instant::now();
+    assert!(fast.ends_with(b"ok"), "{}", String::from_utf8_lossy(&fast));
+    let slow_done = slow_task.await.unwrap();
+    assert!(
+        fast_done < slow_done,
+        "the second exchange waited for the slow body pass"
+    );
+}

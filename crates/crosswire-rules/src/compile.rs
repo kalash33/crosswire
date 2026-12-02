@@ -306,6 +306,8 @@ pub struct Compiled {
     in_scope: [TargetMask; 2],
     /// Per side: parts wanted by `applies_to: all` rules (any other scope).
     any_scope: [TargetMask; 2],
+    /// Per side: the compiled-size charges of the body rules, summed.
+    body_charge: [usize; 2],
     /// The limits the set was compiled under; apply-time caps come from here.
     limits: RuleLimits,
 }
@@ -352,6 +354,10 @@ impl RuleSet {
             if rule.applies_to == AppliesTo::All {
                 out.any_scope[side.index()] |= bit;
             }
+            if part == Part::Body {
+                let c = &mut out.body_charge[side.index()];
+                *c = c.saturating_add(checked.charge);
+            }
             out.index[slot].push(out.rules.len());
             out.rules.push(CompiledRule {
                 id: rule.id,
@@ -397,6 +403,20 @@ impl Compiled {
         } else {
             self.any_scope[side.index()]
         }
+    }
+
+    /// The compiled-size charges of the enabled body rules on `side`,
+    /// summed (each rule is charged the smallest power of two from 4 KiB it
+    /// compiles under; see the module docs).
+    ///
+    /// It bounds how much automaton a body pass may have to walk per byte:
+    /// `regex` stays linear, but a large automaton (a counted repetition such
+    /// as `a{4096}`) can make its lazy DFA give up and fall back to a
+    /// simulation that costs about the automaton's size per byte, some
+    /// hundreds of milliseconds on a 16 KiB body. The relay runs a body pass
+    /// inline only while this charge is small (spec §3.4).
+    pub fn body_charge(&self, side: Side) -> usize {
+        self.body_charge[side.index()]
     }
 
     /// The enabled rules for one target, in list order (whatever their

@@ -158,3 +158,23 @@ fn pathological_patterns_are_linear() {
         );
     }
 }
+
+/// The body charge sums the enabled body rules of one side: plain
+/// patterns are cheap, a counted repetition that passes the compile limits
+/// is charged as the large automaton it is (the relay sends such passes to
+/// the blocking pool).
+#[test]
+fn body_charge_flags_large_automata() {
+    let plain = set(vec![
+        lit(1, Target::ResponseBody, "foo", "bar"),
+        re(2, Target::ResponseBody, "q{2,}", "r"),
+        re(3, Target::RequestHeader, "a{4096}", "b"),
+    ]);
+    assert_eq!(plain.body_charge(Side::Response), 8 << 10);
+    // Head rules are not charged here, whatever their size.
+    assert_eq!(plain.body_charge(Side::Request), 0);
+
+    let heavy = set(vec![re(1, Target::RequestBody, "a{4096}", "b")]);
+    assert!(heavy.body_charge(Side::Request) >= 64 << 10);
+    assert_eq!(heavy.body_charge(Side::Response), 0);
+}

@@ -170,7 +170,11 @@ responses are an exception: they are already forwarded before the final head and
 affected. A spilled exchange records the canonical capture exactly as today.
 
 Applying body rules to more than 64 KiB runs in `tokio::task::spawn_blocking`, so a large regex pass
-never blocks a reactor thread. Smaller bodies run inline.
+never blocks a reactor thread. Smaller bodies run inline only while the side's enabled body rules
+together are charged less than 64 KiB of compiled size (`Compiled::body_charge`; plain patterns are
+charged 4 KiB each). A large automaton, such as a counted repetition `a{1024}` or more, passes the
+compile limits but can make the lazy DFA fall back to a scan costing about its size per byte (some
+hundreds of milliseconds on 16 KiB), so its passes always go to the blocking pool, whatever the body size.
 
 ### 3.5 Recording and diffs (D1)
 
@@ -413,7 +417,8 @@ piped through `tail`.
    backrefs). Compile limits per rule: `size_limit` 1 MiB, `dfa_size_limit` 2 MiB, `nest_limit` 64.
    The whole set is capped at 16 MiB compiled. This tightens the product spec §11.6 row "regex compiled size
    10 MiB" (design.md:421) to a per-set bound, because 256 rules × 10 MiB would be 2.5 GiB (D11).
-   Body passes over 64 KiB run in `spawn_blocking`. The criterion linearity row (§6) is the regression guard.
+   Body passes over 64 KiB, and every body pass of a set whose body rules are charged 64 KiB or more
+   (§3.4), run in `spawn_blocking`. The criterion linearity row (§6) is the regression guard.
 3. **Replacement and output limits** (`RuleLimits`, constants, documented in §11.6 and format.md):
    at most 256 rules; pattern ≤ 4 KiB; replacement ≤ 64 KiB; name ≤ 128 B; at most 10,000 hits per rule per
    message; body output ≤ `max(input, hold_limit)` + 1 MiB; head output ≤ `ParseLimits.head_size`

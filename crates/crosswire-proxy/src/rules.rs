@@ -12,6 +12,15 @@ use crate::buffer;
 /// a large regex pass never holds a reactor thread (spec §3.4).
 const INLINE_BODY_RULES: usize = 64 * 1024;
 
+/// A body pass runs inline only while the side's body rules together are
+/// charged less than this ([`Compiled::body_charge`]). Plain patterns are
+/// charged 4 KiB each, so up to 15 of them stay inline (each measured at
+/// about half a millisecond or less on 64 KiB in release builds); a single
+/// large automaton, such as a counted repetition `a{1024}` or more, always
+/// goes to the blocking pool, whatever the body size, because its pass can
+/// cost hundreds of milliseconds even on 16 KiB.
+const INLINE_BODY_CHARGE: usize = 64 * 1024;
+
 /// The compiled rule set shared by the proxy and whoever edits the rules
 /// (the API, from Task 9). Each exchange takes one [`load`](Self::load)
 /// (an uncontended read lock and an `Arc` clone) and then works on that
@@ -66,9 +75,10 @@ pub(crate) fn skip_reason(r: buffer::SkipReason) -> crosswire_rules::SkipReason 
     }
 }
 
-/// Runs the body rules of `side` on a whole body, inline for a small one
-/// and on the blocking pool past [`INLINE_BODY_RULES`]. A pass that panics
-/// leaves the body unchanged (fail-open).
+/// Runs the body rules of `side` on a whole body: inline for a small body
+/// under cheap rules, on the blocking pool past [`INLINE_BODY_RULES`] or
+/// when the rules' compiled charge reaches [`INLINE_BODY_CHARGE`]. A pass
+/// that panics leaves the body unchanged (fail-open).
 pub(crate) async fn apply_body(
     rules: &Arc<Compiled>,
     body: Bytes,
@@ -77,7 +87,7 @@ pub(crate) async fn apply_body(
     hold_limit: u64,
 ) -> BodyOut {
     let limit = usize::try_from(hold_limit).unwrap_or(usize::MAX);
-    if body.len() <= INLINE_BODY_RULES {
+    if body.len() <= INLINE_BODY_RULES && rules.body_charge(side) < INLINE_BODY_CHARGE {
         return rules.apply_body(&body, side, scope, limit);
     }
     let set = Arc::clone(rules);
