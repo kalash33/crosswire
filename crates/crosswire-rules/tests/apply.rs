@@ -709,3 +709,39 @@ fn compiled_limits_are_kept() {
     assert_eq!(outcome(&out.per_rule, 1), RuleOutcome::Capped);
     assert_eq!(&out.body[..], b"aaa");
 }
+
+/// Each head change addresses its own rule's output: a later rule that
+/// shrinks the head can leave an earlier span past the final head's end,
+/// and replaying the changes in order still rebuilds the output (the case
+/// proptest P4 found).
+#[test]
+fn head_spans_address_each_rules_own_output() {
+    const R: &[u8] = b"HTTP/1.1 200 A Very Long Reason Phrase\r\nX-A: 1\r\n\r\n";
+    let c = set(vec![
+        lit(1, Target::ResponseHeader, "X-A: 1", "X-A: 1111111111"),
+        lit(
+            2,
+            Target::ResponseFirstLine,
+            "A Very Long Reason Phrase",
+            "R",
+        ),
+    ]);
+    let out = c.apply_head(
+        &resp(R),
+        Side::Response,
+        ScopeState::In,
+        &cfg(),
+        Some(get_ctx()),
+    );
+    assert_eq!(
+        out.message.bytes().as_ref(),
+        b"HTTP/1.1 200 R\r\nX-A: 1111111111\r\n\r\n"
+    );
+    assert_eq!(out.changes.len(), 2);
+    // Rule 1's span ends past the final head, which rule 2 shrank.
+    assert!(out.changes[0].span().end() as usize > out.message.bytes().len());
+    assert_eq!(
+        replay_forward(R, &out.changes).as_deref(),
+        Some(out.message.bytes().as_ref())
+    );
+}

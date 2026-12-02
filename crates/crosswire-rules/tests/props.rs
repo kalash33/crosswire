@@ -309,9 +309,17 @@ proptest! {
         let c = compile(rules);
         let out = c.apply_head(&case.msg, case.side, ScopeState::In, &ParserConfig::default(), case.ctx);
         prop_assert_eq!(out.message.body(), case.msg.body(), "{}", case.name);
+        // Each change addresses its own rule's output (a later rule can
+        // shrink the head below an earlier span), so the spans are checked
+        // step by step while replaying them over the head alone.
+        let mut cur = case.msg.bytes().to_vec();
         for ch in &out.changes {
-            prop_assert!(ch.span().range().end <= out.message.bytes().len());
+            let next = replay_forward(&cur, core::slice::from_ref(ch));
+            prop_assert!(next.is_some(), "{}: a head change does not fit the head", case.name);
+            cur = next.unwrap();
+            prop_assert!(ch.span().range().end <= cur.len());
         }
+        prop_assert_eq!(cur, out.message.bytes().to_vec(), "{}", case.name);
 
         let c = compile(vec![re(1, body_target(case.side), "(?s).", &replace)]);
         let body = case.msg.body().unwrap();
