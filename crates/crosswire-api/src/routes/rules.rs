@@ -324,8 +324,13 @@ pub async fn get_rules(
     Extension(ctx): Extension<AuthCtx>,
 ) -> ApiResult<Json<serde_json::Value>> {
     ctx.scopes.require(Cap::Read)?;
-    let (doc, load_error) = state.rules.snapshot();
-    let compiled = state.rules.handle.load();
+    // Under the writer lock, so the document and the counters come from the
+    // same set even while a PUT is swapping.
+    let (doc, load_error, compiled) = {
+        let _writer = state.rules.writer.lock().await;
+        let (doc, load_error) = state.rules.snapshot();
+        (doc, load_error, state.rules.handle.load())
+    };
     let stats = compiled
         .rules()
         .iter()
