@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use axum::Router;
 use crosswire_ca::Ca;
@@ -218,6 +219,13 @@ pub(crate) fn api_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(intercept::forward_all))
         .routes(routes!(rules::get_rules, rules::put_rules))
         .routes(routes!(rules::put_rules_enabled))
+        // Raw input up to 4 MiB arrives base64-encoded beside a draft set,
+        // past the default 2 MB body limit.
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(rules::test_rules))
+                .layer(DefaultBodyLimit::max(rules::TEST_BODY_LIMIT)),
+        )
         .routes(routes!(repeater::send_request))
         .routes(routes!(repeater::list_tabs))
         .routes(routes!(

@@ -87,6 +87,26 @@ async fn ca_key_never_leaves() {
         );
     }
 
+    // Nor does a rule-test preview (`POST /rules/test`, read scope), run on
+    // raw input with the stored set.
+    let raw = base64::engine::general_purpose::STANDARD
+        .encode(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na");
+    let test_body = format!(r#"{{"source":{{"raw":"{raw}","kind":"response"}}}}"#);
+    let (st, _, body) = http(
+        api,
+        "POST",
+        "/api/v1/rules/test",
+        &[
+            ("Cookie", cookie.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(test_body.as_bytes()),
+    )
+    .await;
+    assert_eq!(st, 200, "rules test: {}", String::from_utf8_lossy(&body));
+    assert_absent(&body, &key_b64, key_der.as_slice(), "POST /rules/test body");
+
     // The OpenAPI document (committed and served) carries neither form.
     let committed = std::fs::read(openapi_snapshot_path()).expect("committed openapi");
     assert_absent(

@@ -17,7 +17,9 @@
 //! - applying a compiled set ([`Compiled::apply_head`],
 //!   [`Compiled::apply_body`]) under hit and output caps, with the framing
 //!   fix-ups ([`content_length_fixup`], [`rechunk_single`]) and the diff
-//!   replay contract ([`replay_forward`], [`undo_reverse`]).
+//!   replay contract ([`replay_forward`], [`undo_reverse`]);
+//! - a dry run of every stage on one whole message ([`Compiled::preview`]),
+//!   the engine behind the rule-test endpoint.
 //!
 //! Regexes are `regex::bytes` (linear time) built under fixed limits: 1 MiB
 //! compiled size, 2 MiB lazy-DFA cache and nesting depth 64 per rule, 16 MiB
@@ -28,6 +30,7 @@ mod compile;
 mod document;
 mod fixup;
 mod model;
+mod preview;
 mod template;
 mod validate;
 
@@ -43,5 +46,6 @@ pub use document::{
 };
 pub use fixup::{content_length_fixup, rechunk_single};
 pub use model::{AppliesTo, Matcher, Part, Rule, RuleSet, Side, Target};
+pub use preview::{Preview, PreviewError, PreviewInput};
 pub use template::{Piece, Template, TemplateError, MAX_GROUP};
 pub use validate::{validate, ErrorCode, RuleError, RuleLimits};

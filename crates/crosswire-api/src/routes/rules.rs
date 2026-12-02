@@ -1,5 +1,6 @@
 //! Match-and-replace rule routes: read the rule set with its counters,
-//! replace it, and flip the master switch (spec §5.1).
+//! replace it, flip the master switch (spec §5.1), and preview a set on one
+//! message (`POST /rules/test`, spec §5.2).
 //!
 //! A new set is parsed, validated and compiled **before** anything changes,
 //! then swapped into the proxy's live [`RulesHandle`], recorded as the
@@ -13,14 +14,20 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Instant;
 
 use axum::extract::State;
 use axum::Extension;
-use crosswire_proxy::RulesHandle;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use crosswire_model::{Body, Head, ScopeState, StartLineSpans};
+use crosswire_proxy::{ProxyLimits, RulesHandle};
 use crosswire_rules::{
-    document_to_string, parse_document, AppliesTo, Compiled, DocumentError, RuleError, RuleLimits,
-    RuleSet, StatsSnapshot, DOCUMENT_FORMAT, DOCUMENT_VERSION,
+    document_to_string, parse_document, AppliesTo, Compiled, DocumentError, PreviewInput,
+    RuleError, RuleLimits, RuleOutcome, RuleSet, Side, SkipReason, StatsSnapshot, DOCUMENT_FORMAT,
+    DOCUMENT_VERSION,
 };
+use crosswire_store::{BodySide, Store};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
@@ -30,6 +37,8 @@ use crate::app::AppState;
 use crate::auth::{AuthCtx, Scope as Cap};
 use crate::error::{ApiError, ApiResult};
 use crate::extract::Json;
+use crate::routes::parse_ulid;
+use crate::routes::repeater::ChangeDto;
 use crate::routes::scope::EnabledBody;
 
 /// The settings key the rule set is persisted under (the v1 rules document).
@@ -483,4 +492,378 @@ fn document_error(e: DocumentError) -> ApiError {
         "code": "document_invalid",
         "message": e.to_string(),
     }]))
+}
+
+// -- POST /rules/test (spec §5.2, D17) ---------------------------------------
+
+/// The most message bytes a preview runs on: raw input over this is
+/// refused, and a stored body is cut here (`truncated_input`). It equals the
+/// relay's default hold limit, so a body the preview cuts is one the relay
+/// would not rewrite either.
+pub const TEST_INPUT_MAX: usize = 4 << 20;
+
+/// The request-body limit of `POST /rules/test`: 4 MiB of raw input in
+/// base64 plus room for a draft rule set.
+pub const TEST_BODY_LIMIT: usize = 8 << 20;
+
+/// The `POST /rules/test` body.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RuleTestBody {
+    /// An unsaved draft (a rules document); omitted, the live set runs.
+    #[serde(default)]
+    #[schema(value_type = Option<RulesDocDto>)]
+    pub rules: Option<serde_json::Value>,
+    /// Run only these rule ids (default: every enabled rule of the set).
+    #[serde(default)]
+    pub only: Option<Vec<String>>,
+    /// Run disabled rules too (default `false`).
+    #[serde(default)]
+    pub include_disabled: bool,
+    /// The message to run on.
+    pub source: RuleTestSource,
+    /// The scope verdict the rules see: `in`, `out`, `empty` or
+    /// `host-mismatch` (default: the exchange's, or `in` for raw input).
+    #[serde(default)]
+    pub scope_state: Option<String>,
+}
+
+/// Where a preview's message comes from: a recorded exchange, or raw bytes.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum RuleTestSource {
+    /// One side of a recorded exchange, as recorded (a request's recorded
+    /// bytes are what went upstream). A stored body is read up to 4 MiB.
+    Exchange {
+        /// The exchange id.
+        exchange: String,
+        /// `request` or `response`.
+        side: String,
+    },
+    /// A message given in full.
+    Raw {
+        /// The message bytes (head and body as framed), base64, at most
+        /// 4 MiB decoded.
+        raw: String,
+        /// `request` or `response`.
+        kind: String,
+        /// For a response, the method of the request it answers (default
+        /// `GET`; `HEAD` means no body).
+        #[serde(default)]
+        method: Option<String>,
+    },
+}
+
+/// What a rule-test preview produced. Nothing was sent or recorded.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RuleTestResult {
+    /// The message after every stage and fix-up (head and body as framed),
+    /// base64.
+    pub output: String,
+    /// The changes, in application order, as the history records them.
+    pub changes: Vec<ChangeDto>,
+    /// What each rule that ran did, head rules first.
+    pub per_rule: Vec<RuleTestReport>,
+    /// Time spent applying the rules, microseconds.
+    pub elapsed_us: u64,
+    /// The input is not the whole message: the stored body was over the
+    /// 4 MiB test cap, or its capture was cut. Body rules were then
+    /// reported `skipped` (`too-large`) and the body passed through.
+    pub truncated_input: bool,
+}
+
+/// One rule's part in a preview.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RuleTestReport {
+    /// The rule id.
+    pub id: String,
+    /// `applied`, `no-match`, `skipped`, `failed` or `capped`.
+    pub outcome: String,
+    /// Replacements made (`applied` only; else 0).
+    pub hits: u32,
+    /// For `skipped`, why (`too-large`, `encoded`, `streaming`,
+    /// `expect-continue`, `budget`); for `failed`, what broke.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One message, ready to preview.
+struct TestInput {
+    message: Vec<u8>,
+    side: Side,
+    scope: ScopeState,
+    method: Vec<u8>,
+    cut: bool,
+}
+
+/// Runs a rule set (a draft, or the live one) on one message, exactly as
+/// the relay would, and returns the result. It sends nothing, records
+/// nothing and leaves the live counters alone (the set is compiled afresh
+/// for the run). The work, including reading a stored body, runs on the
+/// blocking pool. A read scope suffices (D17).
+#[utoipa::path(
+    post,
+    path = "/api/v1/rules/test",
+    request_body = RuleTestBody,
+    responses(
+        (status = 200, description = "The preview", body = RuleTestResult),
+        (status = 400, description = "`bad_source`, `bad_scope_state` or `unknown_rule`: the request is malformed"),
+        (status = 404, description = "`not_found` / `no_response`: no such exchange or side"),
+        (status = 413, description = "`input_too_large`: raw input over 4 MiB"),
+        (status = 422, description = "`rules_invalid`: the draft does not validate; `bad_message`: the input is not an HTTP/1 message")
+    )
+)]
+pub async fn test_rules(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+    Json(body): Json<RuleTestBody>,
+) -> ApiResult<Json<RuleTestResult>> {
+    ctx.scopes.require(Cap::Read)?;
+    let mut set = match &body.rules {
+        Some(value) => parse_put(value)?,
+        None => state.rules.snapshot().0,
+    };
+    narrow(&mut set, body.only.as_deref(), body.include_disabled)?;
+    let scope = body.scope_state.as_deref().map(parse_scope).transpose()?;
+    let store = Arc::clone(&state.store);
+    let source = body.source;
+    tokio::task::spawn_blocking(move || run_test(&store, set, source, scope))
+        .await
+        .map_err(|e| ApiError::internal(format!("running the preview: {e}")))?
+        .map(Json)
+}
+
+/// Keeps the rules a preview runs: those in `only` (when given), enabled
+/// or, with `include_disabled`, every supported one. The master switch is
+/// forced on: a preview always runs.
+fn narrow(set: &mut RuleSet, only: Option<&[String]>, include_disabled: bool) -> ApiResult<()> {
+    if let Some(only) = only {
+        let mut ids = Vec::with_capacity(only.len());
+        for id in only {
+            let id = parse_ulid(id)?;
+            if !set.rules.iter().any(|r| r.id == id) {
+                return Err(ApiError::bad_request(
+                    "unknown_rule",
+                    "`only` names a rule the set does not have",
+                ));
+            }
+            ids.push(id);
+        }
+        set.rules.retain(|r| ids.contains(&r.id));
+    }
+    if include_disabled {
+        for rule in &mut set.rules {
+            if rule.unsupported().is_none() {
+                rule.enabled = true;
+            }
+        }
+    }
+    set.enabled = true;
+    Ok(())
+}
+
+fn parse_scope(s: &str) -> ApiResult<ScopeState> {
+    match s {
+        "in" => Ok(ScopeState::In),
+        "out" => Ok(ScopeState::Out),
+        "empty" => Ok(ScopeState::Empty),
+        "host-mismatch" => Ok(ScopeState::HostMismatch),
+        _ => Err(ApiError::bad_request(
+            "bad_scope_state",
+            "scope_state must be in, out, empty or host-mismatch",
+        )),
+    }
+}
+
+fn parse_side(s: &str) -> ApiResult<Side> {
+    match s {
+        "request" => Ok(Side::Request),
+        "response" => Ok(Side::Response),
+        _ => Err(ApiError::bad_request(
+            "bad_source",
+            "side and kind must be request or response",
+        )),
+    }
+}
+
+/// The blocking part of a preview: load the input, compile, apply.
+fn run_test(
+    store: &Store,
+    set: RuleSet,
+    source: RuleTestSource,
+    scope: Option<ScopeState>,
+) -> ApiResult<RuleTestResult> {
+    let input = load_input(store, source, scope)?;
+    let compiled = set.compile(&RuleLimits::default()).map_err(rules_invalid)?;
+    let limits = ProxyLimits::default();
+    let hold_limit = usize::try_from(limits.intercept_hold.min(limits.capture_cap))
+        .unwrap_or(usize::MAX)
+        .min(TEST_INPUT_MAX);
+    let started = Instant::now();
+    let preview = compiled
+        .preview(
+            &PreviewInput {
+                message: &input.message,
+                side: input.side,
+                scope: input.scope,
+                request_method: &input.method,
+                body_cut: input.cut,
+                hold_limit,
+            },
+            &limits.parse,
+        )
+        .map_err(|e| ApiError::unprocessable("bad_message", e.to_string()))?;
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    Ok(RuleTestResult {
+        output: B64.encode(&preview.output),
+        changes: preview.changes.iter().map(ChangeDto::from).collect(),
+        per_rule: preview
+            .per_rule
+            .iter()
+            .map(|r| {
+                let (outcome, hits, detail) = match &r.outcome {
+                    RuleOutcome::Applied { hits } => ("applied", *hits, None),
+                    RuleOutcome::NoMatch => ("no-match", 0, None),
+                    RuleOutcome::Skipped(why) => ("skipped", 0, Some(skip_code(*why).to_owned())),
+                    RuleOutcome::Failed(m) => ("failed", 0, Some(m.clone())),
+                    RuleOutcome::Capped => ("capped", 0, None),
+                };
+                RuleTestReport {
+                    id: r.rule.to_string(),
+                    outcome: outcome.to_owned(),
+                    hits,
+                    detail,
+                }
+            })
+            .collect(),
+        elapsed_us,
+        truncated_input: input.cut,
+    })
+}
+
+fn skip_code(why: SkipReason) -> &'static str {
+    match why {
+        SkipReason::TooLarge => "too-large",
+        SkipReason::Encoded => "encoded",
+        SkipReason::Streaming => "streaming",
+        SkipReason::ExpectContinue => "expect-continue",
+        SkipReason::Budget => "budget",
+    }
+}
+
+/// Reads the message a preview runs on, bounded by [`TEST_INPUT_MAX`].
+fn load_input(
+    store: &Store,
+    source: RuleTestSource,
+    scope: Option<ScopeState>,
+) -> ApiResult<TestInput> {
+    match source {
+        RuleTestSource::Raw { raw, kind, method } => {
+            let side = parse_side(&kind)?;
+            // Refuse before decoding: base64 of 4 MiB is 5,592,408 bytes.
+            if raw.len() > TEST_INPUT_MAX.div_ceil(3) * 4 {
+                return Err(too_large());
+            }
+            let message = B64
+                .decode(raw.as_bytes())
+                .map_err(|_| ApiError::bad_request("bad_source", "raw is not base64"))?;
+            if message.len() > TEST_INPUT_MAX {
+                return Err(too_large());
+            }
+            Ok(TestInput {
+                message,
+                side,
+                scope: scope.unwrap_or(ScopeState::In),
+                method: method.unwrap_or_else(|| "GET".to_owned()).into_bytes(),
+                cut: false,
+            })
+        }
+        RuleTestSource::Exchange { exchange, side } => {
+            let side = parse_side(&side)?;
+            let id = parse_ulid(&exchange)?;
+            let ex = store
+                .get(id)
+                .map_err(|e| ApiError::internal(format!("get failed: {e}")))?
+                .ok_or_else(|| ApiError::not_found("not_found", "no such exchange"))?;
+            let method = head_bytes(ex.request().head())
+                .and_then(|(bytes, spans)| match spans {
+                    StartLineSpans::Request { method, .. } => {
+                        bytes.get(method.range()).map(<[u8]>::to_vec)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| b"GET".to_vec());
+            let (msg, body_side) = match side {
+                Side::Request => (ex.request(), BodySide::Req),
+                Side::Response => (
+                    ex.response().ok_or_else(|| {
+                        ApiError::not_found("no_response", "the exchange has no response")
+                    })?,
+                    BodySide::Resp,
+                ),
+            };
+            let Some((head, _)) = head_bytes(msg.head()) else {
+                return Err(ApiError::unprocessable(
+                    "bad_message",
+                    "the recorded message is not an HTTP/1 head",
+                ));
+            };
+            let mut message = head.to_vec();
+            let cut = match msg.body() {
+                Body::None => false,
+                Body::Inline {
+                    bytes,
+                    truncated_at,
+                    capture_dropped,
+                    ..
+                } => {
+                    let take = bytes.len().min(TEST_INPUT_MAX);
+                    message.extend_from_slice(&bytes[..take]);
+                    take < bytes.len() || truncated_at.is_some() || *capture_dropped
+                }
+                Body::Blob {
+                    truncated_at,
+                    capture_dropped,
+                    ..
+                } => {
+                    let mut bytes = store
+                        .get_body(id, body_side)
+                        .map_err(|e| ApiError::internal(format!("body read failed: {e}")))?
+                        .unwrap_or_default();
+                    let over = bytes.len() > TEST_INPUT_MAX;
+                    bytes.truncate(TEST_INPUT_MAX);
+                    message.extend_from_slice(&bytes);
+                    over || truncated_at.is_some() || *capture_dropped
+                }
+                _ => {
+                    return Err(ApiError::unprocessable(
+                        "bad_message",
+                        "the recorded body is in a newer format",
+                    ))
+                }
+            };
+            Ok(TestInput {
+                message,
+                side,
+                scope: scope.unwrap_or_else(|| ex.scope_state()),
+                method,
+                cut,
+            })
+        }
+    }
+}
+
+/// The bytes and start-line spans of an HTTP/1 head.
+fn head_bytes(head: &Head) -> Option<(&[u8], &StartLineSpans)> {
+    match head {
+        Head::Http1Raw { bytes, spans, .. } => Some((bytes.as_ref(), spans.start_line())),
+        _ => None,
+    }
+}
+
+fn too_large() -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "input_too_large",
+        "the test input is over 4 MiB",
+    )
 }

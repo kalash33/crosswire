@@ -557,3 +557,491 @@ async fn stored_value_loads_at_start() {
     assert!(live.enabled());
     assert_eq!(live.rules().len(), 1);
 }
+
+// -- POST /rules/test (spec §5.2, D17) ---------------------------------------
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use bytes::Bytes;
+use common::{request_message, response_message};
+use crosswire_model::{Body, Exchange, ExchangeState, ScopeState};
+
+const ID_C: &str = "01JD0000000000000000000003";
+
+async fn post_test(app: &TestApp, cookie: &str, body: &Value) -> common::Resp {
+    let bytes = serde_json::to_vec(body).unwrap();
+    app.send("POST", "/api/v1/rules/test", &admin(cookie), Some(&bytes))
+        .await
+}
+
+/// The decoded `output` of a rule-test result.
+fn output(v: &Value) -> Vec<u8> {
+    B64.decode(v["output"].as_str().expect("output is a string"))
+        .expect("output is base64")
+}
+
+/// Submits an in-scope exchange with this request and response and waits
+/// for it; returns its id.
+async fn seed_exchange(app: &TestApp, req: (&[u8], Body), resp: (&[u8], Body)) -> String {
+    let mut e = Exchange::new(request_message(req.0, req.1));
+    e.set_response(response_message(resp.0, resp.1));
+    e.set_scope_state(ScopeState::In);
+    e.set_state(ExchangeState::Committed);
+    let id = e.id().to_string();
+    let before = app
+        .store
+        .list(&Default::default(), None, 1000)
+        .unwrap()
+        .items
+        .len();
+    app.submit(e);
+    app.wait_count(before + 1).await;
+    id
+}
+
+fn per_rule<'a>(v: &'a Value, id: &str) -> &'a Value {
+    v["per_rule"]
+        .as_array()
+        .expect("per_rule is a list")
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("no report for {id}: {v}"))
+}
+
+#[tokio::test]
+async fn test_on_exchange_request_and_response() {
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let id = seed_exchange(
+        &app,
+        (
+            b"GET /a HTTP/1.1\r\nHost: a.test\r\nX-Role: user\r\n\r\n",
+            Body::None,
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n",
+            Body::inline(Bytes::from_static(b"hello world")),
+        ),
+    )
+    .await;
+    // A draft: one request-header rule and one response-body rule; the live
+    // set stays empty.
+    let draft = doc(
+        false,
+        vec![
+            rule(
+                ID_A,
+                true,
+                "request-header",
+                "literal",
+                "X-Role: user",
+                "X-Role: admin",
+            ),
+            rule(
+                ID_B,
+                true,
+                "response-body",
+                "regex",
+                "w(or)ld",
+                "there, w${1}ld",
+            ),
+        ],
+    );
+
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "exchange": id, "side": "request" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    let v = resp.json();
+    assert_eq!(
+        output(&v),
+        b"GET /a HTTP/1.1\r\nHost: a.test\r\nX-Role: admin\r\n\r\n"
+    );
+    assert_eq!(v["truncated_input"], false);
+    assert!(v["elapsed_us"].is_u64(), "{v}");
+    let changes = v["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{v}");
+    assert_eq!(
+        changes[0]["reason"],
+        json!({ "match-replace": { "rule": ID_A } })
+    );
+    assert_eq!(per_rule(&v, ID_A)["outcome"], "applied");
+    assert_eq!(per_rule(&v, ID_A)["hits"], 1);
+    // The response-body rule does not run on a request.
+    assert!(v["per_rule"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["id"] != ID_B));
+
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "exchange": id, "side": "response" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    let v = resp.json();
+    // The body is rewritten and its Content-Length fixed up.
+    assert_eq!(
+        output(&v),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\nhello there, world"
+    );
+    assert_eq!(per_rule(&v, ID_B)["outcome"], "applied");
+    let reasons: Vec<&Value> = v["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["reason"])
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            &json!({ "match-replace": { "rule": ID_B } }),
+            &json!("content-length")
+        ],
+        "{v}"
+    );
+
+    // An unknown exchange is 404; a malformed id is 400.
+    let missing = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "exchange": ID_C, "side": "request" } }),
+    )
+    .await;
+    assert_eq!(missing.status, 404, "{}", missing.body_string());
+}
+
+#[tokio::test]
+async fn test_on_raw() {
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    // `rules` omitted: the live set runs (its master switch is on here).
+    let live = doc(
+        true,
+        vec![rule(
+            ID_A,
+            true,
+            "request-first-line",
+            "literal",
+            "/old",
+            "/new",
+        )],
+    );
+    let put = put_rules(&app, &cookie, &live).await;
+    assert_eq!(put.status, 200, "{}", put.body_string());
+
+    let raw = b"POST /old HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc";
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "source": { "raw": B64.encode(raw), "kind": "request" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    let v = resp.json();
+    assert_eq!(
+        output(&v),
+        b"POST /new HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc"
+    );
+    assert_eq!(per_rule(&v, ID_A)["outcome"], "applied");
+    assert_eq!(v["truncated_input"], false);
+
+    // A raw response answers `method` (HEAD: no body to rewrite).
+    let draft = doc(
+        true,
+        vec![rule(ID_B, true, "response-body", "literal", "x", "y")],
+    );
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx";
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "raw": B64.encode(raw), "kind": "response" } }),
+    )
+    .await;
+    assert_eq!(
+        output(&resp.json()),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\ny"
+    );
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "raw": B64.encode(&raw[..raw.len() - 1]), "kind": "response", "method": "HEAD" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    assert!(resp.json()["changes"].as_array().unwrap().is_empty());
+
+    // A chunked response is rewritten as one chunk, trailers kept.
+    let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n1\r\nx\r\n0\r\nT: 1\r\n\r\n";
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "raw": B64.encode(raw), "kind": "response" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    assert_eq!(
+        output(&resp.json()),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nyy\r\n0\r\nT: 1\r\n\r\n"
+    );
+
+    // Not HTTP: 422 bad_message. Not base64: 400.
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "source": { "raw": B64.encode(b"not a message"), "kind": "request" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 422, "{}", resp.body_string());
+    assert_eq!(resp.json()["error"]["code"], "bad_message");
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "source": { "raw": "***", "kind": "request" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 400, "{}", resp.body_string());
+
+    // Raw input over 4 MiB is refused before anything runs.
+    let mut big = b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 4194304\r\n\r\n".to_vec();
+    big.resize(big.len() + (4 << 20), b'a');
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "source": { "raw": B64.encode(&big), "kind": "request" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 413, "{}", resp.body_string());
+    assert_eq!(resp.json()["error"]["code"], "input_too_large");
+}
+
+#[tokio::test]
+async fn test_blob_body_capped_4_mib() {
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let body = vec![b'a'; 5 << 20];
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-A: 1\r\n\r\n",
+        body.len()
+    );
+    let id = seed_exchange(
+        &app,
+        (b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n", Body::None),
+        (head.as_bytes(), Body::inline(Bytes::from(body))),
+    )
+    .await;
+    // Over 16 KiB, so the store keeps it as a blob.
+    let stored = app.store.get(id.parse().unwrap()).unwrap().unwrap();
+    assert!(
+        matches!(stored.response().unwrap().body(), Body::Blob { .. }),
+        "the body is a blob"
+    );
+    let draft = doc(
+        true,
+        vec![
+            rule(ID_A, true, "response-header", "literal", "X-A: 1", "X-A: 2"),
+            rule(ID_B, true, "response-body", "literal", "a", "b"),
+        ],
+    );
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "exchange": id, "side": "response" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    let v = resp.json();
+    assert_eq!(v["truncated_input"], true);
+    // Head rules ran; the body (cut at 4 MiB) was left to the relay's
+    // too-large rule and passed through.
+    let out = output(&v);
+    let new_head = head.replace("X-A: 1", "X-A: 2");
+    assert!(out.starts_with(new_head.as_bytes()));
+    assert_eq!(out.len(), new_head.len() + (4 << 20));
+    assert_eq!(per_rule(&v, ID_A)["outcome"], "applied");
+    assert_eq!(per_rule(&v, ID_B)["outcome"], "skipped");
+    assert_eq!(per_rule(&v, ID_B)["detail"], "too-large");
+}
+
+#[tokio::test]
+async fn test_draft_include_disabled() {
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let raw = B64.encode(b"GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n");
+    let draft = doc(
+        true,
+        vec![
+            rule(ID_A, false, "request-first-line", "literal", "/x", "/y"),
+            rule(ID_B, true, "request-header", "literal", "a.test", "b.test"),
+        ],
+    );
+    let source = json!({ "raw": raw, "kind": "request" });
+
+    // By default a disabled draft rule does not run.
+    let v = post_test(&app, &cookie, &json!({ "rules": draft, "source": source }))
+        .await
+        .json();
+    assert_eq!(output(&v), b"GET /x HTTP/1.1\r\nHost: b.test\r\n\r\n");
+    assert!(v["per_rule"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["id"] != ID_A));
+
+    // `include_disabled` runs it too.
+    let v = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "include_disabled": true, "source": source }),
+    )
+    .await
+    .json();
+    assert_eq!(output(&v), b"GET /y HTTP/1.1\r\nHost: b.test\r\n\r\n");
+    assert_eq!(per_rule(&v, ID_A)["outcome"], "applied");
+
+    // `only` narrows the run to the listed rules.
+    let v = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "include_disabled": true, "only": [ID_A], "source": source }),
+    )
+    .await
+    .json();
+    assert_eq!(output(&v), b"GET /y HTTP/1.1\r\nHost: a.test\r\n\r\n");
+    assert_eq!(v["per_rule"].as_array().unwrap().len(), 1, "{v}");
+
+    // The draft's master switch does not matter: a preview always runs.
+    let mut off = draft.clone();
+    off["enabled"] = json!(false);
+    let v = post_test(&app, &cookie, &json!({ "rules": off, "source": source }))
+        .await
+        .json();
+    assert_eq!(output(&v), b"GET /x HTTP/1.1\r\nHost: b.test\r\n\r\n");
+
+    // A draft that does not validate is 422 rules_invalid, as on PUT.
+    let bad = doc(
+        true,
+        vec![rule(ID_A, true, "request-body", "regex", "(", "")],
+    );
+    let resp = post_test(&app, &cookie, &json!({ "rules": bad, "source": source })).await;
+    assert_eq!(resp.status, 422, "{}", resp.body_string());
+    assert_eq!(resp.json()["error"]["code"], "rules_invalid");
+
+    // A read token may run a preview (D17).
+    let token = app.make_token("ro", &["read"], &cookie).await;
+    let auth = format!("Bearer {token}");
+    let bytes = serde_json::to_vec(&json!({ "rules": draft, "source": source })).unwrap();
+    let resp = app
+        .send(
+            "POST",
+            "/api/v1/rules/test",
+            &[
+                ("Authorization", auth.as_str()),
+                ("Content-Type", "application/json"),
+            ],
+            Some(&bytes),
+        )
+        .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+}
+
+#[tokio::test]
+async fn test_sends_and_records_nothing() {
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let live = doc(
+        true,
+        vec![rule(
+            ID_A,
+            true,
+            "request-header",
+            "literal",
+            "a.test",
+            "b.test",
+        )],
+    );
+    assert_eq!(put_rules(&app, &cookie, &live).await.status, 200);
+    let id = seed_exchange(
+        &app,
+        (b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n", Body::None),
+        (b"HTTP/1.1 204 No Content\r\n\r\n", Body::None),
+    )
+    .await;
+    let audit_before = audit_log(&app);
+    let listed = |app: &TestApp| {
+        app.store
+            .list(&Default::default(), None, 1000)
+            .unwrap()
+            .items
+            .len()
+    };
+    let rows_before = listed(&app);
+
+    for source in [
+        json!({ "exchange": id, "side": "request" }),
+        json!({ "raw": B64.encode(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n"), "kind": "request" }),
+    ] {
+        let resp = post_test(&app, &cookie, &json!({ "source": source })).await;
+        assert_eq!(resp.status, 200, "{}", resp.body_string());
+        assert_eq!(per_rule(&resp.json(), ID_A)["outcome"], "applied");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Nothing recorded, nothing dialled, nothing audited, and the live
+    // counters did not move.
+    assert_eq!(listed(&app), rows_before);
+    assert_eq!(app.transport.connect_count(), 0);
+    assert_eq!(app.transport.dns_count(), 0);
+    assert_eq!(audit_log(&app), audit_before);
+    let stats = &get_rules(&app, &cookie).await["stats"][ID_A];
+    assert_eq!(stats["hits"], 0, "{stats}");
+    assert_eq!(stats["messages"], 0, "{stats}");
+}
+
+/// The preview runs on the blocking pool: on this single-threaded runtime
+/// (the server shares it), a slow pass inline would hold every other
+/// request until it finished.
+#[tokio::test]
+async fn test_endpoint_runs_off_reactor() {
+    let app = Arc::new(TestApp::new().await);
+    let cookie = app.session_cookie().await;
+    // A counted repetition passes the compile limits but costs O(n·m) on a
+    // matching body.
+    let draft = doc(
+        true,
+        vec![rule(ID_A, true, "request-body", "regex", "a{2048}", "b")],
+    );
+    let mut raw = format!(
+        "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: {}\r\n\r\n",
+        SLOW_BODY
+    )
+    .into_bytes();
+    raw.resize(raw.len() + SLOW_BODY, b'a');
+    let body = json!({ "rules": draft, "source": { "raw": B64.encode(&raw), "kind": "request" } });
+
+    let (slow_app, slow_cookie) = (Arc::clone(&app), cookie.clone());
+    let slow = tokio::spawn(async move {
+        let resp = post_test(&slow_app, &slow_cookie, &body).await;
+        (resp.status, tokio::time::Instant::now())
+    });
+    // Let the preview start, then ask for something cheap.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let health = app.get("/api/v1/health", &read(&cookie)).await;
+    let health_done = tokio::time::Instant::now();
+    assert_eq!(health.status, 200);
+    let (status, slow_done) = slow.await.unwrap();
+    assert_eq!(status, 200);
+    assert!(
+        health_done < slow_done,
+        "a cheap request waited for the preview to finish"
+    );
+}
+
+/// Request-body bytes for the off-reactor test: enough that the pass takes
+/// well over the test's 200 ms head start, in a debug build.
+const SLOW_BODY: usize = 6 << 10;

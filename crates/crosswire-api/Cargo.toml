@@ -17,6 +17,7 @@ crosswire-store = { path = "../crosswire-store" }
 crosswire-scope = { path = "../crosswire-scope" }
 crosswire-proxy = { path = "../crosswire-proxy" }
 crosswire-rules = { path = "../crosswire-rules" }
+crosswire-core = { path = "../crosswire-core" }
 crosswire-tools = { path = "../crosswire-tools" }
 crosswire-ca = { path = "../crosswire-ca" }
 # Needed to construct a `SendRequest` for `POST /repeater/send`: its `raw`
@@ -44,4 +45,3 @@ tracing = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 crosswire-h1 = { path = "../crosswire-h1" }
-crosswire-core = { path = "../crosswire-core" }

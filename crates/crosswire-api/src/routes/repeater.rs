@@ -55,7 +55,7 @@ pub struct SendBody {
 }
 
 /// One recorded edit, summarised.
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct ChangeDto {
     /// The edit operation, a frozen kebab-case code: `insert`, `delete`,
     /// `replace` or `unknown`.
@@ -70,6 +70,23 @@ pub struct ChangeDto {
     pub start: u32,
     /// The affected span's exclusive end offset.
     pub end: u32,
+}
+
+impl From<&crosswire_core::Change> for ChangeDto {
+    fn from(c: &crosswire_core::Change) -> ChangeDto {
+        ChangeDto {
+            op: match serde_json::to_value(c.op()) {
+                Ok(serde_json::Value::String(s)) => s,
+                _ => "unknown".to_owned(),
+            },
+            reason: serde_json::to_value(c.reason()).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "serializing a change reason");
+                serde_json::Value::Null
+            }),
+            start: c.span().start(),
+            end: c.span().end(),
+        }
+    }
 }
 
 /// The outcome of a send.
@@ -101,22 +118,7 @@ impl From<SendOutcome> for SendOutcomeDto {
                 Ok(serde_json::Value::String(s)) => s,
                 _ => String::new(),
             },
-            changes: o
-                .changes
-                .iter()
-                .map(|c| ChangeDto {
-                    op: match serde_json::to_value(c.op()) {
-                        Ok(serde_json::Value::String(s)) => s,
-                        _ => "unknown".to_owned(),
-                    },
-                    reason: serde_json::to_value(c.reason()).unwrap_or_else(|e| {
-                        tracing::warn!(error = %e, "serializing a change reason");
-                        serde_json::Value::Null
-                    }),
-                    start: c.span().start(),
-                    end: c.span().end(),
-                })
-                .collect(),
+            changes: o.changes.iter().map(ChangeDto::from).collect(),
             skipped: o.skipped,
             cert_override: o.cert_override,
             ttfb_ms: o.ttfb_ms,
