@@ -101,9 +101,15 @@ The exact action strings the code emits, each produced once by
 `audit_completeness`:
 
 `session.bootstrap`, `auth.fail`, `token.create`, `token.revoke`, `scope.set`,
-`intercept.enabled`, `intercept.rules`, `repeater.send`,
+`intercept.enabled`, `intercept.rules`, `rules.set`, `rules.enabled`,
+`repeater.send`,
 `repeater.send.out_of_scope`, `allow.add`, `cert.override.config`,
 `browser.profile_reset`, `listener.bind`, `listener.stop`, `ca.generate`.
+
+The match-and-replace actions (`rules.set` from `PUT /api/v1/rules`,
+`rules.enabled` from `PUT /api/v1/rules/enabled`) record the rule count and,
+for the switch, `enabled` or `disabled`; never a rule's name, pattern or
+replacement.
 
 Three more actions are audited but are not in the list above, so
 `audit_completeness` does not assert them: `enforce_scope_strictly` (written by

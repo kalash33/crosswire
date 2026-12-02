@@ -1388,3 +1388,115 @@ async fn corrupt_intercept_rules_start_default() {
         sigint_and_wait(&mut child.0);
     }
 }
+
+async fn rules_status(api: SocketAddr, cookie: &str) -> serde_json::Value {
+    let read = [("Cookie", cookie), ("Sec-Fetch-Site", "same-origin")];
+    let (s, _, b) = http(api, "GET", "/api/v1/rules", &read, None).await;
+    assert_eq!(s, 200, "get rules: {}", String::from_utf8_lossy(&b));
+    serde_json::from_slice(&b).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_survive_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("proj");
+    let ca_dir = tmp.path().join("ca");
+    let p = project.to_str().unwrap();
+    let cad = ca_dir.to_str().unwrap();
+    let doc = br#"{"format":"crosswire.match-replace","version":1,"enabled":true,"rules":[{"id":"01JD0000000000000000000001","name":"tag","enabled":true,"target":"request-header","match":{"type":"literal","pattern":"X-A: 1","case_insensitive":false},"replace":"X-A: 2","applies_to":"all","comment":"c"}]}"#;
+
+    // First run: replace the rules, then stop.
+    {
+        let mut child = Reap(spawn_serve(p, cad));
+        let startup = tokio::task::block_in_place(|| wait_serve_startup(&mut child.0));
+        let api = startup.api;
+        let cookie = api_session(api, &token_from_bootstrap_line(&startup.bootstrap_line)).await;
+        let admin = [
+            ("Cookie", cookie.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/json"),
+        ];
+        let (s, _, b) = http(api, "PUT", "/api/v1/rules", &admin, Some(doc)).await;
+        assert_eq!(s, 200, "put rules: {}", String::from_utf8_lossy(&b));
+        sigint_and_wait(&mut child.0);
+    }
+
+    // Second run over the same project: the document and the master switch
+    // came back.
+    {
+        let mut child = Reap(spawn_serve(p, cad));
+        let startup = tokio::task::block_in_place(|| wait_serve_startup(&mut child.0));
+        let api = startup.api;
+        let cookie = api_session(api, &token_from_bootstrap_line(&startup.bootstrap_line)).await;
+        let mut v = rules_status(api, &cookie).await;
+        assert!(v.get("load_error").is_none(), "{v}");
+        assert!(
+            v["stats"]["01JD0000000000000000000001"].is_object(),
+            "the stored rule is compiled and live: {v}"
+        );
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("stats");
+        let want: serde_json::Value = serde_json::from_slice(doc).unwrap();
+        assert_eq!(v, want, "the rules did not survive the restart");
+        sigint_and_wait(&mut child.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn corrupt_rules_start_empty_with_load_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("proj");
+    let ca_dir = tmp.path().join("ca");
+
+    // Create the project with one clean run.
+    {
+        let mut child = Reap(spawn_serve(
+            project.to_str().unwrap(),
+            ca_dir.to_str().unwrap(),
+        ));
+        let _ = tokio::task::block_in_place(|| wait_serve_startup(&mut child.0));
+        sigint_and_wait(&mut child.0);
+    }
+
+    // Three kinds of bad stored value: not JSON, a newer document version,
+    // and a document that parses but does not compile. Each time serve
+    // starts with no rules and a load error, and keeps the stored value.
+    for bad in [
+        "{not json",
+        r#"{"format":"crosswire.match-replace","version":2,"enabled":true,"rules":[]}"#,
+        r#"{"version":1,"enabled":true,"rules":[{"id":"01JD0000000000000000000001","enabled":true,"target":"request-body","match":{"type":"regex","pattern":"("},"replace":"x"}]}"#,
+    ] {
+        {
+            let store = assert_closed_cleanly(&project);
+            let control = store.control().unwrap();
+            control.setting_put("match_replace", bad).unwrap();
+            drop(control);
+            store.close().unwrap();
+        }
+        let mut child = Reap(spawn_serve(
+            project.to_str().unwrap(),
+            ca_dir.to_str().unwrap(),
+        ));
+        let startup = tokio::task::block_in_place(|| wait_serve_startup(&mut child.0));
+        let api = startup.api;
+        let cookie = api_session(api, &token_from_bootstrap_line(&startup.bootstrap_line)).await;
+        let v = rules_status(api, &cookie).await;
+        assert_eq!(v["rules"], serde_json::json!([]), "{bad}: {v}");
+        assert_eq!(v["enabled"], false, "{bad}: {v}");
+        assert!(
+            v["load_error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{bad}: {v}"
+        );
+        sigint_and_wait(&mut child.0);
+
+        // The stored value was kept untouched.
+        let store = assert_closed_cleanly(&project);
+        let stored = store
+            .control()
+            .unwrap()
+            .setting_get("match_replace")
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some(bad), "the stored value was kept");
+        store.close().unwrap();
+    }
+}

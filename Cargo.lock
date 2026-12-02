@@ -485,6 +485,7 @@ dependencies = [
  "crosswire-h1",
  "crosswire-model",
  "crosswire-proxy",
+ "crosswire-rules",
  "crosswire-scope",
  "crosswire-store",
  "crosswire-tools",

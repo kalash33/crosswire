@@ -1,7 +1,9 @@
 //! The API error type and its stable JSON body.
 //!
 //! Every error the API returns, including `421`, `401`, `403` and `422`,
-//! serialises as `{"error":{"code":"<snake_case>","message":"..."}}`.
+//! serialises as `{"error":{"code":"<snake_case>","message":"..."}}`. An
+//! error that lists several problems (such as `422 rules_invalid`) also
+//! carries them as `error.errors`.
 
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -18,6 +20,9 @@ pub struct ApiError {
     pub code: &'static str,
     /// A human-readable message. Never contains captured bytes or secrets.
     pub message: String,
+    /// The individual problems, when the error lists several (rendered as
+    /// `error.errors`; absent otherwise).
+    pub errors: Option<serde_json::Value>,
 }
 
 /// The `error` field of the envelope.
@@ -30,6 +35,8 @@ struct Body {
 struct Inner {
     code: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errors: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -40,7 +47,15 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            errors: None,
         }
+    }
+
+    /// Attaches the list of individual problems (`error.errors`).
+    #[must_use]
+    pub fn with_errors(mut self, errors: serde_json::Value) -> ApiError {
+        self.errors = Some(errors);
+        self
     }
 
     /// `400 Bad Request`.
@@ -116,6 +131,7 @@ impl IntoResponse for ApiError {
             error: Inner {
                 code: self.code,
                 message: self.message,
+                errors: self.errors,
             },
         };
         (self.status, Json(body)).into_response()

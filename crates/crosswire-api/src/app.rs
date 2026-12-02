@@ -18,6 +18,7 @@ use utoipa_axum::routes;
 
 use crate::auth::{gate, RateLimiter};
 use crate::preview_token::PreviewKey;
+use crate::routes::rules::RulesState;
 use crate::session::SessionStore;
 use crate::tokens::BootstrapStore;
 
@@ -110,6 +111,9 @@ pub struct AppState {
     /// The per-serve secret that signs preview capability tokens (§11.1).
     /// Generated once at serve start; never serialized or logged.
     pub preview_key: Arc<PreviewKey>,
+    /// The match-and-replace rules: the proxy's live compiled set, its source
+    /// document and the swap counter the event stream watches.
+    pub rules: Arc<RulesState>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -157,7 +161,18 @@ impl AppState {
             project: config.project.clone(),
             auth_limiter: RateLimiter::new(),
             preview_key: Arc::new(PreviewKey::random()),
+            rules: Arc::new(RulesState::default()),
         })
+    }
+
+    /// Replaces the match-and-replace state (by default an empty set with the
+    /// master switch off). `serve` passes the state loaded from the project,
+    /// whose [`RulesState::handle`] is also the proxy's `ProxyDeps::rules`, so
+    /// a `PUT /rules` reaches the relay.
+    #[must_use]
+    pub fn with_rules(mut self, rules: Arc<RulesState>) -> AppState {
+        self.rules = rules;
+        self
     }
 }
 
@@ -174,7 +189,7 @@ pub fn bootstrap_token(state: &AppState) -> String {
 /// Every route, with no middleware applied (used for the router and for the
 /// OpenAPI document).
 pub(crate) fn api_routes() -> OpenApiRouter<AppState> {
-    use crate::routes::{exchanges, intercept, misc, repeater, scope, tokens};
+    use crate::routes::{exchanges, intercept, misc, repeater, rules, scope, tokens};
     OpenApiRouter::new()
         // Unauthenticated.
         .routes(routes!(misc::health))
@@ -201,6 +216,8 @@ pub(crate) fn api_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(intercept::forward_held))
         .routes(routes!(intercept::drop_held))
         .routes(routes!(intercept::forward_all))
+        .routes(routes!(rules::get_rules, rules::put_rules))
+        .routes(routes!(rules::put_rules_enabled))
         .routes(routes!(repeater::send_request))
         .routes(routes!(repeater::list_tabs))
         .routes(routes!(

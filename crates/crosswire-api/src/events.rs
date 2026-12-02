@@ -1,5 +1,6 @@
-//! The `GET /events` WebSocket: streams recorder events and intercept
-//! held-count changes to an authenticated subscriber.
+//! The `GET /events` WebSocket: streams recorder events, intercept
+//! held-count changes and match-and-replace rule-set swaps to an
+//! authenticated subscriber.
 //!
 //! Authentication is one of: a session cookie (with the same-origin/`Origin`
 //! check), an `Authorization: Bearer` header, or a first text frame
@@ -121,6 +122,7 @@ async fn stream(
 
     let mut events = state.store.subscribe();
     let mut intercept_rx = state.intercept.subscribe();
+    let mut rules_rx = state.rules.subscribe();
 
     loop {
         tokio::select! {
@@ -143,6 +145,17 @@ async fn stream(
                 }
                 let held = state.intercept.held().len();
                 let frame = format!("{{\"type\":\"intercept\",\"held\":{held}}}");
+                if socket.send(Message::Text(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+            changed = rules_rx.changed() => {
+                if changed.is_err() {
+                    continue;
+                }
+                // The swap counter only: a client refetches `GET /rules`.
+                let version = *rules_rx.borrow_and_update();
+                let frame = format!("{{\"type\":\"rules\",\"version\":{version}}}");
                 if socket.send(Message::Text(frame.into())).await.is_err() {
                     break;
                 }

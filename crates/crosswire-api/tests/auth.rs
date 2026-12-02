@@ -177,6 +177,12 @@ async fn read_token_cannot_mutate() {
             "{\"skip_extensions\":[],\"skip_out_of_scope\":true,\"overflow\":\"forward-newest\",\"on_timeout\":\"forward\"}",
         ),
         ("PUT", "/api/v1/settings/enforce_scope_strictly".into(), "{\"enabled\":true}"),
+        (
+            "PUT",
+            "/api/v1/rules".into(),
+            "{\"version\":1,\"enabled\":true,\"rules\":[]}",
+        ),
+        ("PUT", "/api/v1/rules/enabled".into(), "{\"enabled\":true}"),
         ("POST", "/api/v1/tokens".into(), "{\"name\":\"x\",\"scopes\":[\"read\"]}"),
         ("DELETE", format!("/api/v1/tokens/{ZERO_ULID}"), ""),
     ];

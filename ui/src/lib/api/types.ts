@@ -14,6 +14,9 @@ export const MIRRORED_SCHEMAS = [
   'ImportBody',
   'PatchBody',
   'ProjectInfo',
+  'RuleDto',
+  'RuleMatchDto',
+  'RulesDocDto',
   'RulesDto',
   'SendBody',
   'SendOutcomeDto',
@@ -85,6 +88,45 @@ export interface ImportBody {
 export interface PatchBody {
   notes?: string | null;
   tags?: string[] | null;
+}
+
+/** One match-and-replace rule (`PUT /rules`). */
+export interface RuleDto {
+  /** `in-scope` (default) or `all`. */
+  applies_to?: string;
+  /** Free-form note, at most 1 KiB. */
+  comment?: string;
+  enabled?: boolean;
+  /** A ULID, stable across edits. */
+  id: string;
+  match: RuleMatchDto;
+  /** Display name, at most 128 bytes. */
+  name?: string;
+  /** Replacement template (`$$`, `$N`, `${N}`). */
+  replace?: string;
+  /** `request-first-line`, `request-header`, `request-body`, `response-first-line`, `response-header` or `response-body`. */
+  target: string;
+}
+
+/** The `match` part of a match-and-replace rule. */
+export interface RuleMatchDto {
+  case_insensitive?: boolean;
+  /** `literal` or `regex`. */
+  type: string;
+  /** The literal text or the regex pattern, at most 4 KiB. */
+  pattern?: string;
+}
+
+/** The match-and-replace rules document (`PUT /rules` body). */
+export interface RulesDocDto {
+  /** The master switch. */
+  enabled?: boolean;
+  /** `crosswire.match-replace`. */
+  format?: string | null;
+  /** The rules, in application order. */
+  rules?: RuleDto[];
+  /** Document version; only `1`. */
+  version: number;
 }
 
 /** The intercept rules, over the wire. */

@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use crosswire_api::{bootstrap_token, router, ApiConfig, AppState};
+use crosswire_api::{bootstrap_token, router, ApiConfig, AppState, RulesState};
 use crosswire_ca::Ca;
 use crosswire_client::{DestinationGate, RustlsBackend, Transport};
 use crosswire_h1::{Parser, ParserConfig, Progress, ResponseContext};
@@ -43,6 +43,9 @@ pub struct Opts {
     pub proxy_addr: Option<SocketAddr>,
     /// The project `/health` reports, if any.
     pub project: Option<crosswire_api::ProjectInfo>,
+    /// The stored `match_replace` setting value the rules start from, as
+    /// `serve` would read it at open.
+    pub match_replace: Option<String>,
 }
 
 impl Default for Opts {
@@ -56,6 +59,7 @@ impl Default for Opts {
             bootstrap_ttl: Duration::from_secs(60),
             proxy_addr: None,
             project: None,
+            match_replace: None,
         }
     }
 }
@@ -151,7 +155,8 @@ impl TestApp {
             port,
             &config,
         )
-        .unwrap();
+        .unwrap()
+        .with_rules(Arc::new(RulesState::load(opts.match_replace.as_deref())));
 
         let app = router(state.clone());
         tokio::spawn(async move {

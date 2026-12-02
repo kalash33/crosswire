@@ -16,6 +16,7 @@ crosswire-model = { path = "../crosswire-model" }
 crosswire-store = { path = "../crosswire-store" }
 crosswire-scope = { path = "../crosswire-scope" }
 crosswire-proxy = { path = "../crosswire-proxy" }
+crosswire-rules = { path = "../crosswire-rules" }
 crosswire-tools = { path = "../crosswire-tools" }
 crosswire-ca = { path = "../crosswire-ca" }
 # Needed to construct a `SendRequest` for `POST /repeater/send`: its `raw`

@@ -332,10 +332,15 @@ host-421 gates walk it automatically, `docs/security-gates.md:129-131`)
 | `GET /api/v1/rules/export` | read | the document, `Content-Disposition: attachment; filename="crosswire-rules.json"` | `rules.export` |
 | `POST /api/v1/rules/test` | read | `RuleTestBody` → `RuleTestResult` (§5.2) | — |
 
-Error codes follow the stable envelope (`docs/api.md` "Envelope and versions"). Validation codes:
-`too_many_rules`, `name_too_long`, `pattern_too_long`, `replacement_too_long`,
+Error codes follow the stable envelope (`docs/api.md` "Envelope and versions"); the list is
+`error.errors`. Validation codes:
+`too_many_rules`, `name_too_long`, `comment_too_long`, `pattern_too_long`, `replacement_too_long`,
 `regex_invalid`, `regex_too_big`, `crlf_in_head_replacement`, `empty_first_line`,
-`variables_not_supported`, `bad_group_ref`, `unknown_target`, `duplicate_id`.
+`variables_not_supported`, `bad_group_ref`, `unknown_target`, `duplicate_id`. A body that is not a
+v1 document (not JSON of that shape, another `format`, `version` other than 1, an `id` that is not
+a ULID) is the same `422 rules_invalid` with one `document_invalid` entry. `PUT /rules/enabled`
+while `load_error` is set is `409 rules_load_error`, so the switch cannot overwrite a stored
+value that is only unreadable; `PUT /rules` replaces it and clears the error.
 
 ### 5.2 Rule-test preview
 

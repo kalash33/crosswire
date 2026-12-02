@@ -45,5 +45,6 @@ pub use error::{ApiError, ApiResult};
 pub use openapi::document;
 pub use preview_token::{mint, verify, PreviewKey, PreviewTokenError};
 pub use routes::intercept::RulesDto;
+pub use routes::rules::{RulesState, SETTING_MATCH_REPLACE};
 pub use session::SessionStore;
 pub use tokens::{token_hash, BootstrapStore};

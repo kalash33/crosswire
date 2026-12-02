@@ -278,12 +278,15 @@ Frames are tagged by `type`. Recorder events carry a strictly increasing `seq`:
 {"type":"marker","marker":{...},"seq":43}
 {"type":"lagged","missed":3,"seq":47}
 {"type":"intercept","held":2}
+{"type":"rules","version":3}
 ```
 
 `received` means an exchange entered the write queue; `committed` means it is
 durable. A `lagged` frame tells a slow reader that events were dropped. The
 other recorder event types are `error` and `limit-exceeded`. The `intercept` frame
-(no `seq`) reports how many requests are held right now.
+(no `seq`) reports how many requests are held right now. The `rules` frame (no
+`seq`) is sent each time the match-and-replace rule set changes; `version` counts
+the changes since `serve` started, and a client refetches `GET /api/v1/rules`.
 
 `?after=<seq>` asks to resume from a sequence number, but the stream is a live
 broadcast with no replay buffer. The server answers it with one

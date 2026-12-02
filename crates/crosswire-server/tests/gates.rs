@@ -39,10 +39,31 @@ async fn ca_key_never_leaves() {
         .expect("the key PEM decodes");
     assert!(!key_der.is_empty(), "the key DER is non-empty");
 
+    // A stored rule set, so `GET /rules` returns a populated document and
+    // live stats rather than the empty default.
+    let (st, _, body) = http(
+        api,
+        "PUT",
+        "/api/v1/rules",
+        &[
+            ("Cookie", cookie.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(br#"{"version":1,"enabled":true,"rules":[{"id":"01JD0000000000000000000001","name":"n","enabled":true,"target":"response-body","match":{"type":"literal","pattern":"a"},"replace":"b"}]}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "put rules: {}", String::from_utf8_lossy(&body));
+
     // No API response body carries the key. Walk every GET route the document
     // advertises (unauthenticated ones are reached without the cookie; the
     // cookie is harmless on them).
-    for path in get_routes() {
+    let routes = get_routes();
+    assert!(
+        routes.iter().any(|p| p == "/api/v1/rules"),
+        "GET /rules is walked"
+    );
+    for path in routes {
         if path == "/api/v1/events" {
             continue; // the WebSocket route
         }
@@ -404,6 +425,26 @@ async fn audit_completeness() {
     .await;
     assert_eq!(st, 200, "intercept rules");
 
+    // rules.set and rules.enabled.
+    let (st, _, body) = http(
+        api,
+        "PUT",
+        "/api/v1/rules",
+        &admin,
+        Some(br#"{"version":1,"enabled":false,"rules":[{"id":"01JD0000000000000000000001","name":"n","enabled":true,"target":"response-body","match":{"type":"literal","pattern":"a"},"replace":"b"}]}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "rules set: {}", String::from_utf8_lossy(&body));
+    let (st, _, _) = http(
+        api,
+        "PUT",
+        "/api/v1/rules/enabled",
+        &admin,
+        Some(br#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "rules enabled");
+
     // repeater.send.out_of_scope + repeater.send: one allowed out-of-scope send
     // to the upstream (reachable because of --allow).
     let raw = base64::engine::general_purpose::STANDARD
@@ -466,6 +507,8 @@ async fn audit_completeness() {
         "enforce_scope_strictly",
         "intercept.enabled",
         "intercept.rules",
+        "rules.set",
+        "rules.enabled",
         "repeater.send",
         "repeater.send.out_of_scope",
         "allow.add",

@@ -5,6 +5,7 @@ pub mod intercept;
 pub mod misc;
 pub mod preview;
 pub mod repeater;
+pub mod rules;
 pub mod scope;
 pub mod tokens;
 

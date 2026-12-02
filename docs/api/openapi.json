@@ -755,6 +755,63 @@
         }
       }
     },
+    "/api/v1/rules": {
+      "get": {
+        "summary": "Returns the rule set, the per-rule counters (enabled rules only; they\nrestart at zero whenever the set is recompiled) and `load_error` when the\nstored value could not be loaded at start.",
+        "operationId": "get_rules",
+        "responses": {
+          "200": {
+            "description": "The rules document plus `stats` (counters per enabled rule id) and, when the stored value did not load, `load_error`"
+          }
+        }
+      },
+      "put": {
+        "summary": "Replaces the rule set (and its master switch). The document is validated\nand compiled first; any problem is `422 rules_invalid` with every error\nlisted in `error.errors`, and leaves the live set, the stored value and\nthe event stream untouched.",
+        "operationId": "put_rules",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RulesDocDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The rules were replaced"
+          },
+          "422": {
+            "description": "`rules_invalid`: the document is malformed or a rule does not validate; `error.errors` lists `{rule_id?, field, code, message}`"
+          }
+        }
+      }
+    },
+    "/api/v1/rules/enabled": {
+      "put": {
+        "summary": "Turns the master switch on or off, keeping the rules. Refused with\n`409 rules_load_error` while the stored value could not be loaded, so the\nswitch cannot overwrite rules that are only unreadable.",
+        "operationId": "put_rules_enabled",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnabledBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The master switch was changed"
+          },
+          "409": {
+            "description": "`rules_load_error`: the stored rules did not load; replace them with `PUT /rules` first"
+          }
+        }
+      }
+    },
     "/api/v1/scope": {
       "get": {
         "summary": "Returns the current scope source document, plus `enforce_strict` (whether\nstrict scope enforcement is on).",
@@ -1050,14 +1107,14 @@
       },
       "EnabledBody": {
         "type": "object",
-        "description": "The `PUT /intercept/enabled` body.",
+        "description": "The `PUT /settings/enforce_scope_strictly` body.",
         "required": [
           "enabled"
         ],
         "properties": {
           "enabled": {
             "type": "boolean",
-            "description": "Whether intercept is on."
+            "description": "Whether the setting is on."
           }
         }
       },
@@ -1184,6 +1241,103 @@
           "path": {
             "type": "string",
             "description": "The project directory's absolute path."
+          }
+        }
+      },
+      "RuleDto": {
+        "type": "object",
+        "description": "One match-and-replace rule.",
+        "required": [
+          "id",
+          "target",
+          "match"
+        ],
+        "properties": {
+          "applies_to": {
+            "type": "string",
+            "description": "`in-scope` (default) or `all`."
+          },
+          "comment": {
+            "type": "string",
+            "description": "A free-form note, at most 1 KiB (default empty)."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the rule runs (default `false`)."
+          },
+          "id": {
+            "type": "string",
+            "description": "A ULID, stable across edits; recorded changes name it."
+          },
+          "match": {
+            "$ref": "#/components/schemas/RuleMatchDto",
+            "description": "What the rule looks for."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name, at most 128 bytes (default empty)."
+          },
+          "replace": {
+            "type": "string",
+            "description": "The replacement template (`$$`, `$N`, `${N}`; default empty)."
+          },
+          "target": {
+            "type": "string",
+            "description": "`request-first-line`, `request-header`, `request-body`,\n`response-first-line`, `response-header` or `response-body`. Another\ncode is kept but the rule must stay disabled."
+          }
+        }
+      },
+      "RuleMatchDto": {
+        "type": "object",
+        "description": "The `match` part of a rule.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "case_insensitive": {
+            "type": "boolean",
+            "description": "Match without case (default `false`)."
+          },
+          "pattern": {
+            "type": "string",
+            "description": "The literal text or the regex pattern (at most 4 KiB)."
+          },
+          "type": {
+            "type": "string",
+            "description": "`literal` or `regex`. Another code is kept but the rule must stay\ndisabled."
+          }
+        }
+      },
+      "RulesDocDto": {
+        "type": "object",
+        "description": "A rules document (spec §4.2): the `PUT /rules` body, the document part of\n`GET /rules`, and the project's `match_replace` setting.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "The master switch (default `false`)."
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`crosswire.match-replace`; may be omitted on the way in."
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuleDto"
+            },
+            "description": "The rules, in application order."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The document version; only `1` is accepted.",
+            "minimum": 0
           }
         }
       },
