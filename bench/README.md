@@ -145,6 +145,16 @@ is built first so no run follows a cold release build.
 | **0.2 baseline**: `8e8c99e` (proxy sources as at `bf69ed5`), 2026-11-24 | 1064 / 1070 / 1618 | **1070** | 31,043 req/s | a first run straight after the cold release build gave 2072 (proxy at half its later rate) and is excluded |
 | after 0.2 T1 (response hold hook, exchange tag, response diffs) | 1053 / 1111 / 1177 | **1111** (+41) | 36,596 req/s | within ±0.05 ms; every run < 2 ms |
 | **after M-a** (`cffa629`: T1–T5, response intercept), 2026-12-01 | 1463 / 1026 / 1029 | **1029** (−41) | 23,506 / 30,621 req/s | within ±0.05 ms; every run < 2 ms. The first latency run (straight after Spotlight indexing settled) is the high one, as in the baseline row; two throughput runs back to back, both well over 5,000 |
+| **after M-b**, rules master on with an empty set (`CROSSWIRE_PERF_RULES=empty`; `4ae2560`: T6–T10 plus review fixes), 2026-12-02 | 1101 / 1167 / 1103 | **1103** (+33) | 34,980 req/s | within ±0.05 ms; every run < 2 ms. Runs started at 1-min load < 4, AC, Low Power Mode 0 (the 5- and 15-min loads were still settling from earlier builds) |
+| after M-b, rules loaded with the master switch off (`CROSSWIRE_PERF_RULES=off`: the head20 and body5 rules, switch off) | 1155 / 1081 / 1091 | **1091** (+21) | — | within ±0.05 ms; every run < 2 ms |
+
+#### M-b rule loads (not the no-rules budget)
+
+| load | p50 delta (µs) | throughput (MITM) | gate |
+|---|---|---|---|
+| `head20`: 20 header rules, 10 per side, every field line scanned, one header added per side | 1217 | 32,876 req/s | asserted: p50 < 2 ms and ≥ 5,000 req/s, both met |
+| `body5`: 5 response-body rules, every 16 KiB body buffered | 1285 | 31,416 req/s | report-only |
+
 
 Why the p99 is not the bound here: this is an *in-process, closed-loop*
 measurement — the load generator, the proxy and the TLS upstream all share one
@@ -349,6 +359,29 @@ numbers. The SUMMARY line adds `slow_frames` (index:ms of each frame over
 
 The numbers below before the 0.1.1 row are the non-virtualised list, kept for
 the record.
+
+
+## Match-and-replace engine (spec §6)
+
+`cargo bench --locked -p crosswire-rules --bench apply` (criterion), M2, AC
+power, Low Power Mode 0, 2026-12-02, `4ae2560`:
+
+| row | median | target | result |
+|---|---|---|---|
+| 20 header rules on a 1 KiB request head (6 hit, one adds a line) | 37.9 µs | < 25 µs | **missed** (see below) |
+| 5 regex body rules on 64 KiB | 291.7 µs | < 1 ms | met |
+| `(a\|aa)*c` 1 MiB / 4 MiB | 0.70 ms / 2.81 ms (ratio 4.0) | < 250 ms, ratio ≤ 5 | met |
+| `.*.*.*=` 1 MiB / 4 MiB | 0.67 ms / 2.86 ms (ratio 4.2) | < 250 ms, ratio ≤ 5 | met |
+| `x*` (empty match, hit cap) 1 MiB / 4 MiB | 0.33 ms / 0.36 ms (ratio 1.1) | < 250 ms, ratio ≤ 5 | met |
+
+The head row misses its target. A breakdown in a release build: the 14
+rules that match nothing cost 6.2 µs together; the 6 that hit cost 29 µs,
+about 4.8 µs each, of which about 3 µs is the mandatory re-parse of the edited
+1 KiB head (`apply_edits`; a bare `crosswire-h1` parse of that head is 2.9 µs)
+and most of the rest is the framing-header comparison. The target is not
+changed here; closing it needs a faster head parse or a proven-safe way to skip
+the re-parse for value-only edits, and is open for a decision. The proxy-level
+`head20` gate above (p50 < 2 ms, ≥ 5,000 req/s) holds.
 
 ## Reference machine: MacBook Air (Mac14,2), Apple M2, 8 cores, 8 GiB, macOS
 
