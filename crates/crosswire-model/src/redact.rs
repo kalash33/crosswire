@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use bytes::Bytes;
 use core::ops::Range;
+use crosswire_core::ChangeReason;
 use crosswire_h1::{Parser, ParserConfig, Progress, ResponseContext};
 use serde::{Deserialize, Serialize};
 
@@ -28,10 +29,16 @@ const REDACTED: &[u8] = b"[REDACTED]";
 /// base64url segments separated by dots, the first starting `eyJ`.
 ///
 /// The request target of an HTTP/1 request is scanned with the value
-/// patterns too. Each recorded diff's `before` and `after` bytes are scanned
-/// as opaque byte strings: value patterns match anywhere, and a line of the
+/// patterns too. A recorded diff made by a match-and-replace rule
+/// (`match-replace`) or an operator's intercept edit (`intercept-edit`) has
+/// its non-empty `before` and `after` bytes replaced whole with
+/// `[REDACTED]`: they are whatever a user pattern matched or a user typed,
+/// often a bare token (a cookie value, a key inside a body) with no header
+/// name or prefix around it that the policy could recognise. Every other
+/// diff (the proxy's own rewrites and fix-ups) has its bytes scanned as
+/// opaque byte strings: value patterns match anywhere, and a line of the
 /// form `Name: value` whose name is in `header_names` has its value
-/// replaced (a bare value with no header context cannot be recognised).
+/// replaced.
 /// An inline body is scrubbed with the value patterns only (header names do
 /// not apply to a body, which has no header context); a blob body is a pack
 /// reference with no in-process bytes and is left untouched.
@@ -210,11 +217,25 @@ impl RedactionPolicy {
         diffs
             .iter()
             .map(|d| {
+                // User-chosen bytes: redacted whole (see the type docs).
+                let whole = matches!(
+                    d.reason(),
+                    ChangeReason::MatchReplace { .. } | ChangeReason::InterceptEdit
+                );
+                let redact = |b: &Bytes| {
+                    if !whole {
+                        self.scrub(b)
+                    } else if b.is_empty() {
+                        Bytes::new()
+                    } else {
+                        Bytes::from_static(REDACTED)
+                    }
+                };
                 Diff::new(
                     d.op(),
                     d.span(),
-                    self.scrub(d.before()),
-                    self.scrub(d.after()),
+                    redact(d.before()),
+                    redact(d.after()),
                     d.reason().clone(),
                 )
             })

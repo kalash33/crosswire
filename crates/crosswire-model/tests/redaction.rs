@@ -159,7 +159,7 @@ fn diffs_are_redacted() {
         Span::new(0, 4),
         bytes::Bytes::from_static(b"Host: x\r\nCookie: a=1\r\n"),
         bytes::Bytes::from_static(b"?access_token=TOK&k=1"),
-        ChangeReason::InterceptEdit,
+        ChangeReason::HopByHop,
     );
     let m = Message::http1_raw(&raw, Body::None, conn("x", 80)).with_diffs(vec![d]);
     let r = RedactionPolicy::default_policy().redact_message(&m);
@@ -167,6 +167,53 @@ fn diffs_are_redacted() {
     assert_eq!(d.before().as_ref(), b"Host: x\r\nCookie: [REDACTED]\r\n");
     assert_eq!(d.after().as_ref(), b"?[REDACTED]&k=1");
     assert_eq!(d.span(), Span::new(0, 4));
+}
+
+#[test]
+fn user_edit_diffs_are_redacted_whole() {
+    use crosswire_core::{ChangeOp, ChangeReason, Span};
+    // A rule or an operator edit can match or type a bare token: no header
+    // name, no `Bearer ` or `access_token=` prefix the policy could see.
+    let raw = parse_req(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let diff = |reason: ChangeReason, before: &'static [u8], after: &'static [u8]| {
+        Diff::new(
+            ChangeOp::Replace,
+            Span::new(16, 24),
+            bytes::Bytes::from_static(before),
+            bytes::Bytes::from_static(after),
+            reason,
+        )
+    };
+    let rule = ChangeReason::MatchReplace {
+        rule: "01JD0000000000000000000001".into(),
+    };
+    let diffs = vec![
+        diff(rule.clone(), b"s3cr3t-session-id", b"other-session"),
+        diff(ChangeReason::InterceptEdit, b"hunter2", b"hunter3"),
+        // An insert keeps its empty `before`.
+        diff(rule, b"", b"tok-123"),
+        // The proxy's own diffs keep their context scrub.
+        diff(ChangeReason::ContentLength, b"5", b"7"),
+    ];
+    let m = Message::http1_raw(&raw, Body::None, conn("x", 80)).with_diffs(diffs);
+    let r = RedactionPolicy::default_policy().redact_message(&m);
+    let got: Vec<(&[u8], &[u8])> = r
+        .diffs()
+        .iter()
+        .map(|d| (d.before().as_ref(), d.after().as_ref()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (&b"[REDACTED]"[..], &b"[REDACTED]"[..]),
+            (&b"[REDACTED]"[..], &b"[REDACTED]"[..]),
+            (&b""[..], &b"[REDACTED]"[..]),
+            (&b"5"[..], &b"7"[..]),
+        ]
+    );
+    // Spans and reasons are kept, so the edit list still reads.
+    assert!(r.diffs().iter().all(|d| d.span() == Span::new(16, 24)));
+    assert_eq!(r.diffs()[1].reason(), &ChangeReason::InterceptEdit);
 }
 
 #[test]

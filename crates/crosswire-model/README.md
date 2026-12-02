@@ -22,7 +22,10 @@ store writes it, the API will serve it, the proxy will fill it.
 - Does no I/O, no networking and no storage. It never reads the clock except to
   mint a ULID in `Exchange::new` and `Marker::new` (`std` only).
 - Does not redact inline bodies yet; only the head, the request target and the
-  recorded diffs are redacted. Blob bodies are untouched.
+  recorded diffs are redacted. Blob bodies are untouched. A diff made by a
+  match-and-replace rule or an intercept edit is redacted whole (its bytes can
+  be a bare token the policy could not recognise); the proxy's own diffs are
+  scrubbed by header name and value pattern.
 
 ## Key types
 
