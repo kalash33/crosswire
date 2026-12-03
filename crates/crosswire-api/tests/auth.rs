@@ -183,6 +183,11 @@ async fn read_token_cannot_mutate() {
             "{\"version\":1,\"enabled\":true,\"rules\":[]}",
         ),
         ("PUT", "/api/v1/rules/enabled".into(), "{\"enabled\":true}"),
+        (
+            "POST",
+            "/api/v1/rules/import".into(),
+            "{\"document\":{\"version\":1,\"rules\":[]},\"mode\":\"replace\"}",
+        ),
         ("POST", "/api/v1/tokens".into(), "{\"name\":\"x\",\"scopes\":[\"read\"]}"),
         ("DELETE", format!("/api/v1/tokens/{ZERO_ULID}"), ""),
     ];

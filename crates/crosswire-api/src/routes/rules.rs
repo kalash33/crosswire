@@ -1,6 +1,6 @@
 //! Match-and-replace rule routes: read the rule set with its counters,
-//! replace it, flip the master switch (spec §5.1), and preview a set on one
-//! message (`POST /rules/test`, spec §5.2).
+//! replace it, flip the master switch, import and export it (spec §5.1), and
+//! preview a set on one message (`POST /rules/test`, spec §5.2).
 //!
 //! A new set is parsed, validated and compiled **before** anything changes,
 //! then swapped into the proxy's live [`RulesHandle`], recorded as the
@@ -12,11 +12,12 @@
 //! pattern) are returned to the caller only: they are never logged, and the
 //! audit rows carry the rule count alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Instant;
 
 use axum::extract::State;
+use axum::response::IntoResponse;
 use axum::Extension;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -28,9 +29,11 @@ use crosswire_rules::{
     DOCUMENT_VERSION,
 };
 use crosswire_store::{BodySide, Store};
-use http::StatusCode;
+use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use http::{HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, Semaphore};
+use ulid::Ulid;
 use utoipa::ToSchema;
 
 use crate::app::AppState;
@@ -369,7 +372,8 @@ pub async fn put_rules(
     let rules = &state.rules;
     let _writer = rules.writer.lock().await;
     let compiled = compile(&set).await?;
-    commit(&state, &ctx, set, compiled, "rules.set");
+    let detail = format!("ok ({} rules)", set.rules.len());
+    commit(&state, &ctx, set, compiled, "rules.set", &detail);
     Ok(StatusCode::OK)
 }
 
@@ -401,7 +405,12 @@ pub async fn put_rules_enabled(
     }
     set.enabled = body.enabled;
     let compiled = compile(&set).await?;
-    commit(&state, &ctx, set, compiled, "rules.enabled");
+    let detail = format!(
+        "{} ({} rules)",
+        if set.enabled { "enabled" } else { "disabled" },
+        set.rules.len()
+    );
+    commit(&state, &ctx, set, compiled, "rules.enabled", &detail);
     Ok(StatusCode::OK)
 }
 
@@ -432,21 +441,19 @@ async fn compile(set: &RuleSet) -> ApiResult<Compiled> {
 }
 
 /// Swaps, audits and persists an accepted set. The caller holds `writer`.
-fn commit(state: &AppState, ctx: &AuthCtx, set: RuleSet, compiled: Compiled, action: &str) {
-    let count = set.rules.len();
-    let enabled = set.enabled;
+/// `detail` is the audit result: counts and the switch only, never a rule's
+/// text.
+fn commit(
+    state: &AppState,
+    ctx: &AuthCtx,
+    set: RuleSet,
+    compiled: Compiled,
+    action: &str,
+    detail: &str,
+) {
     let serialized = document_to_string(&set);
     state.rules.swap(set, compiled);
-    // Audit detail is the rule count (and the switch): never a rule's text.
-    let result = if action == "rules.enabled" {
-        format!(
-            "{} ({count} rules)",
-            if enabled { "enabled" } else { "disabled" }
-        )
-    } else {
-        format!("ok ({count} rules)")
-    };
-    let _ = state.store.audit(&ctx.actor, action, "", &result);
+    let _ = state.store.audit(&ctx.actor, action, "", detail);
     // Persist so a restart loads the same set (the server's `load_rules`
     // reads this setting at open).
     let persisted = state
@@ -501,6 +508,174 @@ fn document_error(e: DocumentError) -> ApiError {
         "code": "document_invalid",
         "message": e.to_string(),
     }]))
+}
+
+// -- POST /rules/import, GET /rules/export (spec §5.1, D4) --------------------
+
+/// The request-body limit of `POST /rules/import` (1 MiB); a larger body is
+/// `413` before any of it is parsed.
+pub const IMPORT_BODY_LIMIT: usize = 1 << 20;
+
+/// The `POST /rules/import` body.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RulesImportBody {
+    /// A rules document (the `GET /rules/export` file).
+    #[schema(value_type = Object)]
+    pub document: serde_json::Value,
+    /// `append` (after the current rules) or `replace` (instead of them).
+    pub mode: String,
+}
+
+/// What an import did.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RulesImportResult {
+    /// Rules added to the set (all disabled).
+    pub imported: usize,
+    /// Entries of the source that were not imported, and why.
+    pub skipped: Vec<RulesImportSkip>,
+}
+
+/// One source entry an import left out.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RulesImportSkip {
+    /// The entry's position in the source's rule list.
+    pub index: usize,
+    /// Why it was left out.
+    pub reason: String,
+}
+
+/// The rules an import adds, before they meet the live set.
+struct Incoming {
+    rules: Vec<crosswire_rules::Rule>,
+    skipped: Vec<RulesImportSkip>,
+}
+
+/// Reads an import's `document`.
+fn parse_import(document: &serde_json::Value) -> ApiResult<Incoming> {
+    let bytes = serde_json::to_vec(document)
+        .map_err(|e| ApiError::internal(format!("re-encoding the body: {e}")))?;
+    let set = parse_document(&bytes).map_err(document_error)?;
+    Ok(Incoming {
+        rules: set.rules,
+        skipped: Vec::new(),
+    })
+}
+
+/// Imports rules into the set. Every imported rule arrives **disabled** and
+/// the master switch is left as it is, so nothing an import brings runs
+/// until the operator turns it on. An imported id that the kept rules or an
+/// earlier imported rule already use is replaced by a fresh ULID. The
+/// resulting set is validated and compiled before anything changes: a rule
+/// that does not validate refuses the whole import (`422 rules_invalid`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/rules/import",
+    request_body = RulesImportBody,
+    responses(
+        (status = 200, description = "The rules were imported, disabled", body = RulesImportResult),
+        (status = 400, description = "`bad_mode`: mode is not `append` or `replace`"),
+        (status = 409, description = "`rules_load_error`: the stored rules did not load; only `replace` may overwrite them"),
+        (status = 413, description = "The body is over 1 MiB"),
+        (status = 422, description = "`rules_invalid`: the document is not a rules document, or the resulting set does not validate; `error.errors` lists `{rule_id?, field, code, message}`")
+    )
+)]
+pub async fn import_rules(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+    Json(body): Json<RulesImportBody>,
+) -> ApiResult<Json<RulesImportResult>> {
+    ctx.scopes.require(Cap::Admin)?;
+    let replace = match body.mode.as_str() {
+        "append" => false,
+        "replace" => true,
+        _ => {
+            return Err(ApiError::bad_request(
+                "bad_mode",
+                "mode must be append or replace",
+            ))
+        }
+    };
+    let incoming = parse_import(&body.document)?;
+    let rules = &state.rules;
+    let _writer = rules.writer.lock().await;
+    let (current, load_error) = rules.snapshot();
+    if load_error.is_some() && !replace {
+        return Err(ApiError::conflict(
+            "rules_load_error",
+            "the stored rules did not load; import with mode replace, or replace them with PUT /api/v1/rules first",
+        ));
+    }
+    let mut set = if replace {
+        RuleSet {
+            enabled: current.enabled,
+            rules: Vec::new(),
+        }
+    } else {
+        current
+    };
+    let imported = incoming.rules.len();
+    let mut used: HashSet<Ulid> = set.rules.iter().map(|r| r.id).collect();
+    for mut rule in incoming.rules {
+        rule.enabled = false;
+        while !used.insert(rule.id) {
+            rule.id = Ulid::generate();
+        }
+        set.rules.push(rule);
+    }
+    let compiled = compile(&set).await?;
+    let detail = format!(
+        "{} {imported} imported, {} skipped ({} rules)",
+        if replace { "replace:" } else { "append:" },
+        incoming.skipped.len(),
+        set.rules.len()
+    );
+    commit(&state, &ctx, set, compiled, "rules.import", &detail);
+    Ok(Json(RulesImportResult {
+        imported,
+        skipped: incoming.skipped,
+    }))
+}
+
+/// Downloads the rule set as a rules document (the file `POST /rules/import`
+/// reads), as an attachment named `crosswire-rules.json`. The export is the
+/// operator's own rules, unredacted; it is audited with the rule count.
+#[utoipa::path(
+    get,
+    path = "/api/v1/rules/export",
+    responses(
+        (status = 200, description = "The rules document, `Content-Disposition: attachment; filename=\"crosswire-rules.json\"`", content_type = "application/json"),
+        (status = 409, description = "`rules_load_error`: the stored rules did not load, so there is nothing faithful to export")
+    )
+)]
+pub async fn export_rules(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+) -> ApiResult<impl IntoResponse> {
+    ctx.scopes.require(Cap::Read)?;
+    let (doc, load_error) = {
+        let _writer = state.rules.writer.lock().await;
+        state.rules.snapshot()
+    };
+    if load_error.is_some() {
+        return Err(ApiError::conflict(
+            "rules_load_error",
+            "the stored rules did not load; there is nothing to export",
+        ));
+    }
+    let body = document_to_string(&doc);
+    let _ = state.store.audit(
+        &ctx.actor,
+        "rules.export",
+        "",
+        &format!("ok ({} rules)", doc.rules.len()),
+    );
+    let mut headers = http::HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"crosswire-rules.json\""),
+    );
+    Ok((StatusCode::OK, headers, body))
 }
 
 // -- POST /rules/test (spec §5.2, D17) ---------------------------------------

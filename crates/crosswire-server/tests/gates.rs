@@ -63,6 +63,10 @@ async fn ca_key_never_leaves() {
         routes.iter().any(|p| p == "/api/v1/rules"),
         "GET /rules is walked"
     );
+    assert!(
+        routes.iter().any(|p| p == "/api/v1/rules/export"),
+        "GET /rules/export is walked"
+    );
     for path in routes {
         if path == "/api/v1/events" {
             continue; // the WebSocket route
@@ -465,6 +469,19 @@ async fn audit_completeness() {
     .await;
     assert_eq!(st, 200, "rules enabled");
 
+    // rules.import and rules.export.
+    let (st, _, body) = http(
+        api,
+        "POST",
+        "/api/v1/rules/import",
+        &admin,
+        Some(br#"{"mode":"append","document":{"version":1,"rules":[{"id":"01JD0000000000000000000002","target":"request-body","match":{"type":"literal","pattern":"c"},"replace":"d"}]}}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "rules import: {}", String::from_utf8_lossy(&body));
+    let (st, _, body) = http(api, "GET", "/api/v1/rules/export", &admin, None).await;
+    assert_eq!(st, 200, "rules export: {}", String::from_utf8_lossy(&body));
+
     // repeater.send.out_of_scope + repeater.send: one allowed out-of-scope send
     // to the upstream (reachable because of --allow).
     let raw = base64::engine::general_purpose::STANDARD
@@ -529,6 +546,8 @@ async fn audit_completeness() {
         "intercept.rules",
         "rules.set",
         "rules.enabled",
+        "rules.import",
+        "rules.export",
         "repeater.send",
         "repeater.send.out_of_scope",
         "allow.add",
