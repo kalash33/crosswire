@@ -24,9 +24,9 @@ use base64::Engine as _;
 use crosswire_model::{Body, Head, ScopeState, StartLineSpans};
 use crosswire_proxy::{ProxyLimits, RulesHandle};
 use crosswire_rules::{
-    document_to_string, parse_document, AppliesTo, Compiled, DocumentError, PreviewInput,
-    RuleError, RuleLimits, RuleOutcome, RuleSet, Side, SkipReason, StatsSnapshot, DOCUMENT_FORMAT,
-    DOCUMENT_VERSION,
+    document_to_string, from_burp, parse_document, AppliesTo, Compiled, DocumentError,
+    PreviewInput, RuleError, RuleLimits, RuleOutcome, RuleSet, Side, SkipReason, StatsSnapshot,
+    DOCUMENT_FORMAT, DOCUMENT_VERSION,
 };
 use crosswire_store::{BodySide, Store};
 use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -519,7 +519,10 @@ pub const IMPORT_BODY_LIMIT: usize = 1 << 20;
 /// The `POST /rules/import` body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RulesImportBody {
-    /// A rules document (the `GET /rules/export` file).
+    /// A rules document (the `GET /rules/export` file), or a Burp Suite
+    /// user- or project-options JSON file, whose
+    /// `proxy.match_replace_rules` are mapped onto native rules (detected by
+    /// that shape).
     #[schema(value_type = Object)]
     pub document: serde_json::Value,
     /// `append` (after the current rules) or `replace` (instead of them).
@@ -550,8 +553,23 @@ struct Incoming {
     skipped: Vec<RulesImportSkip>,
 }
 
-/// Reads an import's `document`.
+/// Reads an import's `document`: a Burp options file when it has that
+/// shape, else a native rules document. Burp entries that cannot be mapped
+/// are reported as skipped; a native document is all or nothing.
 fn parse_import(document: &serde_json::Value) -> ApiResult<Incoming> {
+    if let Some(burp) = from_burp(document, Ulid::generate, &RuleLimits::default()) {
+        return Ok(Incoming {
+            rules: burp.rules,
+            skipped: burp
+                .skipped
+                .into_iter()
+                .map(|s| RulesImportSkip {
+                    index: s.index,
+                    reason: s.reason,
+                })
+                .collect(),
+        });
+    }
     let bytes = serde_json::to_vec(document)
         .map_err(|e| ApiError::internal(format!("re-encoding the body: {e}")))?;
     let set = parse_document(&bytes).map_err(document_error)?;
@@ -561,7 +579,9 @@ fn parse_import(document: &serde_json::Value) -> ApiResult<Incoming> {
     })
 }
 
-/// Imports rules into the set. Every imported rule arrives **disabled** and
+/// Imports rules into the set, from a rules document or from a Burp Suite
+/// options file (its `proxy.match_replace_rules`; entries that cannot be
+/// mapped are listed in `skipped`). Every imported rule arrives **disabled** and
 /// the master switch is left as it is, so nothing an import brings runs
 /// until the operator turns it on. An imported id that the kept rules or an
 /// earlier imported rule already use is replaced by a fresh ULID. The

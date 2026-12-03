@@ -455,3 +455,102 @@ async fn export_headers_and_round_trip() {
     assert_eq!(resp.status, 409, "{}", resp.body_string());
     assert_eq!(resp.json()["error"]["code"], "rules_load_error");
 }
+
+/// The hand-written Burp user-options fixture of `crosswire-rules`.
+fn burp_fixture() -> Value {
+    serde_json::from_str(include_str!(
+        "../../crosswire-rules/tests/fixtures/burp-user-options.json"
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn burp_mapping_table() {
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    put_rules(&app, &cookie, &good_doc()).await;
+
+    let resp = import(&app, &cookie, &burp_fixture(), "append").await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    assert_eq!(resp.json()["imported"], 7);
+
+    let after = get_rules(&app, &cookie).await;
+    let rules = after["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 9);
+    // The live rules are kept, and still run.
+    assert_eq!(ids(&after)[..2], [ID_A, ID_B]);
+    assert_eq!(app.state.rules.handle().load().rules().len(), 1);
+    let expect = [
+        (
+            "request-header",
+            "regex",
+            "^User-Agent: .*$",
+            "User-Agent: crosswire-test",
+        ),
+        ("request-header", "literal", "", "X-Added: 1"),
+        ("response-body", "literal", "price=", "price=$$5"),
+        (
+            "response-header",
+            "regex",
+            r"^Server: (\w+)/.*$",
+            r"Server: $1 $$ \x",
+        ),
+        ("request-first-line", "regex", "HTTP/2", "HTTP/1.1"),
+        ("response-first-line", "literal", "403 Forbidden", "200 OK"),
+        ("request-body", "literal", "token=old", "token=new"),
+    ];
+    for (r, (target, kind, pattern, replace)) in rules[2..].iter().zip(expect) {
+        assert_eq!(r["target"], target, "{r}");
+        assert_eq!(r["match"]["type"], kind, "{r}");
+        assert_eq!(r["match"]["pattern"], pattern, "{r}");
+        assert_eq!(r["match"]["case_insensitive"], false, "{r}");
+        assert_eq!(r["replace"], replace, "{r}");
+        assert_eq!(r["enabled"], false, "a Burp rule arrives disabled: {r}");
+        assert_eq!(r["applies_to"], "in-scope", "{r}");
+        assert!(ulid::Ulid::from_string(r["id"].as_str().unwrap()).is_ok());
+    }
+    assert_eq!(rules[2]["name"], "Swap the user agent");
+    assert_eq!(rules[2]["comment"], "Swap the user agent");
+    assert_eq!(rules[3]["name"], "Burp rule 2");
+
+    // Audited with counts only.
+    let log = audit_log(&app);
+    let row = log
+        .lines()
+        .find(|l| l.contains("\"rules.import\""))
+        .expect("rules.import is audited");
+    assert!(row.contains("7 imported, 5 skipped"), "{row}");
+    for secret in ["User-Agent", "token=old", "Swap the user agent"] {
+        assert!(!log.contains(secret), "audit carries {secret}: {log}");
+    }
+}
+
+#[tokio::test]
+async fn burp_unsupported_types_skipped() {
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let resp = import(&app, &cookie, &burp_fixture(), "replace").await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    assert_eq!(
+        resp.json()["skipped"],
+        json!([
+            { "index": 7, "reason": "unsupported rule type request_param_name" },
+            { "index": 8, "reason": "unsupported rule type request_param_value" },
+            { "index": 9, "reason": "regex_invalid (match.pattern)" },
+            { "index": 10, "reason": "variables_not_supported (replace)" },
+            { "index": 11, "reason": "no rule_type" },
+        ])
+    );
+
+    // A Burp file with nothing usable imports nothing, and replace empties
+    // the set.
+    let none = json!({ "proxy": { "match_replace_rules": [
+        { "rule_type": "request_param_name", "string_match": "a" },
+    ] } });
+    let resp = import(&app, &cookie, &none, "replace").await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    let v = resp.json();
+    assert_eq!(v["imported"], 0);
+    assert_eq!(v["skipped"][0]["index"], 0);
+    assert_eq!(ids(&get_rules(&app, &cookie).await), Vec::<String>::new());
+}

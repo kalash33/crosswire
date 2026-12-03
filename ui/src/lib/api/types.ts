@@ -194,7 +194,7 @@ export interface RulesDocDto {
 
 /** The `POST /rules/import` body. */
 export interface RulesImportBody {
-  /** A rules document (the `GET /rules/export` file). */
+  /** A rules document (the `GET /rules/export` file), or a Burp user-options JSON (its `proxy.match_replace_rules`). */
   document: Record<string, unknown>;
   /** `append` (after the current rules) or `replace` (instead of them). */
   mode: string;
