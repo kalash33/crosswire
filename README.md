@@ -14,8 +14,9 @@ in one binary: a history with Pretty, Raw, Headers and Hex views, a repeater
 with send history and response diff, request intercept, scope rules, a decoder,
 tags and notes. It is built on a byte-exact HTTP stack, so malformed and
 ambiguous HTTP is kept and sent as it is, with every deviation recorded as a
-diagnostic. It does **not** yet do HTTP/2, Intruder-style fuzzing, response
-intercept, match-and-replace or extensions; see the [roadmap](#project-status-and-roadmap).
+diagnostic. Response intercept and match-and-replace are built for 0.2 and
+not yet released. It does **not** yet do HTTP/2, Intruder-style fuzzing or
+extensions; see the [roadmap](#project-status-and-roadmap).
 It is a pure community project: no company behind it, nothing gated.
 
 ![Crosswire History view: a captured JSON response shown in the Pretty tab](docs/images/crosswire-history.png)
@@ -148,14 +149,13 @@ stream, is [docs/api.md](docs/api.md); the credential design is
 | Message viewer | Pretty (JSON and form or query parameters as tables), Raw (coloured heads, line wrap, visible control characters, find), Headers and Hex tabs; large bodies bounded | Shipped |
 | History tools | Search, filters, column picker, bulk tag and add-to-scope, tags and notes, copy as curl, copy raw | Shipped |
 | Repeater | Raw and assisted modes, scope checks, redirects, saved drafts, per-tab send history (last 50), restore a past send, "Compare with previous" line diff, renamable tabs | Shipped |
-| Request intercept | Hold, edit and forward, drop, forward-all, skip rules, hold limits and an overflow policy; starts disabled | Shipped |
+| Intercept | Hold, edit and forward, drop, forward-all for requests and responses (by rule or per request), skip rules, hold limits and an overflow policy; starts disabled | Shipped (responses: 0.2, unreleased) |
+| Match-and-replace | Ordered rules on the start line, header lines or body of either side, literal or regex, scoped, each switchable plus a master switch; a test pane, per-rule hit and skip counts, every change recorded and shown in History; JSON export and import, Burp Suite rules import (imported rules arrive disabled) | 0.2, unreleased |
 | Scope | Include and exclude rules (host, suffix, regex, IP, CIDR, port, scheme, path), a verdict on every exchange, pasted program lists imported, optional strict enforcement | Shipped |
 | Decoder | Decode the selected message in its own pane or route | Shipped |
 | Browser launcher | `crosswire browser` and `crosswire app`: Chrome, Chromium, Edge or Brave with a dedicated profile | Shipped |
 | Web UI | Embedded in the binary; dark and light themes, remappable shortcuts, installable as its own window | Shipped |
 | REST and WebSocket API | Own loopback socket, bootstrap session and scoped tokens, OpenAPI document | Shipped |
-| Response intercept | Hold and edit responses | Not yet (0.2) |
-| Match-and-replace | Rules applied to traffic | Not yet (0.2) |
 | Intruder | Positions, payloads, attacks | Not yet (0.2) |
 | HTTP/2 and WebSocket editing | Proxying and editing | Not yet (spec section 14) |
 | Extensions and plugins | | Not yet |

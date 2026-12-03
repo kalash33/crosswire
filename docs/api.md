@@ -448,10 +448,9 @@ and an entry held longer than 120 seconds follows `on_timeout` (requests) or
 
 Match-and-replace rules rewrite requests and responses as they pass through
 the proxy: the start line, single header lines, or the whole body, with a
-literal or a regex and a `$`-template replacement. In this release the rules
-are driven through the API only; the UI view comes in a later release. The
-rule set is saved with the project, and its master switch starts as it was
-saved.
+literal or a regex and a `$`-template replacement. The UI's **Match &
+replace** view (`/rules`) drives the same routes. The rule set is saved with
+the project, and its master switch starts as it was saved.
 
 | Route | Needs | What it does |
 |---|---|---|
@@ -459,6 +458,8 @@ saved.
 | `PUT /api/v1/rules` | `admin` | Replace the whole document. It is validated and compiled first; any problem is `422 rules_invalid` with every error in `error.errors` (`{rule_id?, field, code, message}`) and nothing changes |
 | `PUT /api/v1/rules/enabled` | `admin` | `{"enabled":true}`: the master switch. `409 rules_load_error` while the stored set did not load |
 | `POST /api/v1/rules/test` | `read` | Preview a draft or the live set on one message (below). Sends and records nothing |
+| `POST /api/v1/rules/import` | `admin` | Add rules from a rules document or a Burp Suite options file (below). Every imported rule arrives disabled |
+| `GET /api/v1/rules/export` | `read` | The rule set as a rules document, downloaded as `crosswire-rules.json` |
 
 A document:
 
@@ -515,10 +516,59 @@ there and `truncated_input` is set; body rules then report `skipped`
 (`too-large`). The preview runs exactly the relay's stages and limits, off the
 request thread, and leaves the live counters alone.
 
+### Import and export
+
+`GET /rules/export` returns the rule set as the same document `GET /rules`
+shows (without `stats`), with `Content-Disposition: attachment;
+filename="crosswire-rules.json"`. It is `409 rules_load_error` while the stored
+set did not load.
+
+`POST /rules/import` takes `{"document": ..., "mode": "append" | "replace"}`.
+`document` is either a rules document (an export) or a Burp Suite user- or
+project-options JSON file; a file with a `proxy.match_replace_rules` list (at
+the top level, or under `user_options` or `project_options`) is read as Burp.
+
+```sh
+curl -s -H "Authorization: Bearer $ADMIN_SECRET" -H 'Content-Type: application/json' \
+  -d "{\"mode\":\"append\",\"document\":$(cat crosswire-rules.json)}" \
+  http://localhost:8081/api/v1/rules/import
+```
+
+```json
+{"imported":3,"skipped":[{"index":1,"reason":"unsupported rule type request_param_name"}]}
+```
+
+- Every imported rule arrives **disabled**, whatever the file says, and the
+  master switch is left as it is: nothing an import brings runs until you
+  turn it on.
+- `append` adds the rules after the current ones; `replace` swaps the whole
+  list. An imported id that is already in use is replaced by a fresh one.
+- The resulting set is validated and compiled before anything changes. For a
+  rules document one bad rule refuses the whole import (`422 rules_invalid`,
+  with every error). A Burp entry that cannot be mapped (a parameter or
+  WebSocket rule type, a Java-only regex construct such as a look-around or a
+  back-reference, a `${name}` group) is left out and listed in `skipped` with
+  the reason, and the rest are imported.
+- The request body is limited to 1 MiB (`413` before it is read). `mode` other
+  than `append` or `replace` is `400 bad_mode`. While the stored set did not
+  load, only `replace` is accepted (`409 rules_load_error`).
+
+The Burp mapping: `rule_type` `request_header` becomes `target`
+`request-header`, and so on for the first line, header and body of each side;
+`is_simple_match: true` becomes a case-sensitive `literal`, otherwise a
+case-sensitive `regex`; `string_match` and `string_replace` become `pattern`
+and `replace` (Java's `\$` and `\\` escapes are rewritten, and a literal
+replacement's `$` is doubled); `comment` becomes both `comment` and `name`;
+`applies_to` is `in-scope`. The full table is in
+[coming-from-burp.md](coming-from-burp.md#importing-burp-rules) and in the
+module docs of `crosswire_rules::burp`.
+
 Rules can inject content into every page you browse, so a project or an
 imported rule set from someone else deserves a look before you turn it on.
-Saving and switching rules is audited (`rules.set`, `rules.enabled`, with the
-rule count only). When a copy is redacted, the bytes of a rule's or an
+Saving, switching, importing and exporting rules is audited (`rules.set`,
+`rules.enabled`, `rules.import`, `rules.export`), with counts only: the rule
+count, and for an import the mode and the imported and skipped counts, never a
+rule's text. When a copy is redacted, the bytes of a rule's or an
 intercept edit's recorded change are redacted whole.
 
 ## Reading the OpenAPI document
