@@ -718,6 +718,49 @@ async fn test_on_exchange_request_and_response() {
 }
 
 #[tokio::test]
+async fn test_previews_under_the_live_capture_cap() {
+    // `serve --capture-cap 1024`: the relay's hold limit is
+    // intercept_hold.min(capture_cap) = 1 KiB, so a 2 KiB body is not
+    // rewritten. The preview must say the same, not use the defaults.
+    let opts = Opts {
+        proxy_limits: crosswire_proxy::ProxyLimits::builder()
+            .capture_cap(1024)
+            .build(),
+        ..Opts::default()
+    };
+    let app = TestApp::with(opts).await;
+    let cookie = app.session_cookie().await;
+    let draft = doc(
+        true,
+        vec![rule(ID_B, true, "response-body", "literal", "x", "y")],
+    );
+    let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\n\r\n".to_vec();
+    raw.extend_from_slice(&[b'x'; 2048]);
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "raw": B64.encode(&raw), "kind": "response" } }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    let v = resp.json();
+    assert_eq!(output(&v), raw, "the body passes through unchanged");
+    assert_eq!(per_rule(&v, ID_B)["outcome"], "skipped");
+    assert_eq!(per_rule(&v, ID_B)["detail"], "too-large");
+
+    // Under the default limits (4 MiB) the same body is rewritten.
+    let app = TestApp::new().await;
+    let cookie = app.session_cookie().await;
+    let resp = post_test(
+        &app,
+        &cookie,
+        &json!({ "rules": draft, "source": { "raw": B64.encode(&raw), "kind": "response" } }),
+    )
+    .await;
+    assert_eq!(per_rule(&resp.json(), ID_B)["outcome"], "applied");
+}
+
+#[tokio::test]
 async fn test_on_raw() {
     let app = TestApp::new().await;
     let cookie = app.session_cookie().await;

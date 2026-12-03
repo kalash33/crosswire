@@ -64,6 +64,9 @@ pub struct RulesState {
     /// Bounds the rule-test previews running at once (each may compile up
     /// to 256 regexes and hold several copies of a 4 MiB message).
     previews: Semaphore,
+    /// The proxy's limits (`serve`'s `--capture-cap` included): a preview
+    /// runs under the relay's hold limit and parse limits, not defaults.
+    limits: ProxyLimits,
     version: watch::Sender<u64>,
 }
 
@@ -86,8 +89,18 @@ impl RulesState {
             current: RwLock::new(Current { doc, load_error }),
             writer: Mutex::new(()),
             previews: Semaphore::new(TEST_CONCURRENCY),
+            limits: ProxyLimits::default(),
             version: watch::channel(0).0,
         }
+    }
+
+    /// Sets the proxy limits the rule-test preview runs under (by default
+    /// [`ProxyLimits::default`]). `serve` passes the proxy's own, so a
+    /// `--capture-cap` below the hold limit is the preview's limit too.
+    #[must_use]
+    pub fn with_proxy_limits(mut self, limits: ProxyLimits) -> RulesState {
+        self.limits = limits;
+        self
     }
 
     /// Builds the state from the stored `match_replace` setting value, as
@@ -845,7 +858,8 @@ pub async fn test_rules(
         .acquire()
         .await
         .map_err(|e| ApiError::internal(format!("waiting to run the preview: {e}")))?;
-    tokio::task::spawn_blocking(move || run_test(&store, set, source, scope))
+    let limits = state.rules.limits.clone();
+    tokio::task::spawn_blocking(move || run_test(&store, &limits, set, source, scope))
         .await
         .map_err(|e| ApiError::internal(format!("running the preview: {e}")))?
         .map(Json)
@@ -913,13 +927,13 @@ fn parse_side(s: &str) -> ApiResult<Side> {
 /// The blocking part of a preview: load the input, compile, apply.
 fn run_test(
     store: &Store,
+    limits: &ProxyLimits,
     set: RuleSet,
     source: RuleTestSource,
     scope: Option<ScopeState>,
 ) -> ApiResult<RuleTestResult> {
     let input = load_input(store, source, scope)?;
     let compiled = set.compile(&RuleLimits::default()).map_err(rules_invalid)?;
-    let limits = ProxyLimits::default();
     let hold_limit = usize::try_from(limits.intercept_hold.min(limits.capture_cap))
         .unwrap_or(usize::MAX)
         .min(TEST_INPUT_MAX);
@@ -938,15 +952,6 @@ fn run_test(
         )
         .map_err(|e| ApiError::unprocessable("bad_message", e.to_string()))?;
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    Ok(RuleTestResult {
-        output: B64.encode(&preview.output),
-        changes,
-        changes_truncated,
-        per_rule: preview
-            .per_rule
-            .iter()
-            .map(|r| {
-                let (outcome, hits, detail) = match &r.outcome {
     // The diff-budget marker says where recorded bytes would stop; the
     // preview lists positions only, so it is not a change to show.
     let mut listed = preview
@@ -959,6 +964,15 @@ fn run_test(
         .map(ChangeDto::from)
         .collect();
     let changes_truncated = listed.next().is_some();
+    Ok(RuleTestResult {
+        output: B64.encode(&preview.output),
+        changes,
+        changes_truncated,
+        per_rule: preview
+            .per_rule
+            .iter()
+            .map(|r| {
+                let (outcome, hits, detail) = match &r.outcome {
                     RuleOutcome::Applied { hits } => ("applied", *hits, None),
                     RuleOutcome::NoMatch => ("no-match", 0, None),
                     RuleOutcome::Skipped(why) => ("skipped", 0, Some(skip_code(*why).to_owned())),
