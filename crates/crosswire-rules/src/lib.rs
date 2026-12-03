@@ -38,8 +38,8 @@ mod template;
 mod validate;
 
 pub use apply::{
-    body_rules_apply, offset_changes, replay_forward, undo_reverse, BodyOut, RuleOutcome,
-    RuleReport, StageOut,
+    body_rules_apply, is_diffs_truncated, offset_changes, replay_forward, undo_reverse, BodyOut,
+    RuleOutcome, RuleReport, StageOut, DIFFS_TRUNCATED, MAX_POSITION_ONLY_CHANGES,
 };
 pub use burp::{from_burp, is_burp_options, BurpImport, BurpSkip};
 pub use compile::{

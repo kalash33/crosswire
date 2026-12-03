@@ -62,6 +62,7 @@ A literal rule has only `$0`.
 | per regex | `size_limit` 1 MiB, `dfa_size_limit` 2 MiB, `nest_limit` 64 |
 | enabled rules together | 16 MiB compiled |
 | hits per rule per message | 10,000 |
+| diff bytes per message (body stage) | 1 MiB of `before` + `after` copies; past it one `diffs-truncated` change, then changes without bytes |
 
 The product spec's 10 MiB per regex times 256 rules would be 2.5 GiB, hence
 the per-set bound. The `regex` crate does not report a compiled size, so each

@@ -769,7 +769,7 @@ pub struct RuleTestResult {
     /// The message after every stage and fix-up (head and body as framed),
     /// base64.
     pub output: String,
-    /// The changes, in application order, as the history records them.
+    /// The changes, in application order: positions of every change (history keeps their bytes up to 1 MiB per message, then a diffs-truncated marker).
     pub changes: Vec<ChangeDto>,
     /// What each rule that ran did, head rules first.
     pub per_rule: Vec<RuleTestReport>,
@@ -940,18 +940,25 @@ fn run_test(
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(RuleTestResult {
         output: B64.encode(&preview.output),
-        changes: preview
-            .changes
-            .iter()
-            .take(TEST_MAX_CHANGES)
-            .map(ChangeDto::from)
-            .collect(),
-        changes_truncated: preview.changes.len() > TEST_MAX_CHANGES,
+        changes,
+        changes_truncated,
         per_rule: preview
             .per_rule
             .iter()
             .map(|r| {
                 let (outcome, hits, detail) = match &r.outcome {
+    // The diff-budget marker says where recorded bytes would stop; the
+    // preview lists positions only, so it is not a change to show.
+    let mut listed = preview
+        .changes
+        .iter()
+        .filter(|c| !crosswire_rules::is_diffs_truncated(c.reason()));
+    let changes: Vec<ChangeDto> = listed
+        .by_ref()
+        .take(TEST_MAX_CHANGES)
+        .map(ChangeDto::from)
+        .collect();
+    let changes_truncated = listed.next().is_some();
                     RuleOutcome::Applied { hits } => ("applied", *hits, None),
                     RuleOutcome::NoMatch => ("no-match", 0, None),
                     RuleOutcome::Skipped(why) => ("skipped", 0, Some(skip_code(*why).to_owned())),

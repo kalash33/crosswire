@@ -1499,7 +1499,7 @@
             "items": {
               "$ref": "#/components/schemas/ChangeDto"
             },
-            "description": "The changes, in application order, as the history records them."
+            "description": "The changes, in application order: positions of every change (history keeps their bytes up to 1 MiB per message, then a diffs-truncated marker)."
           },
           "changes_truncated": {
             "type": "boolean",

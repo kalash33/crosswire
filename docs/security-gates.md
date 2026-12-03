@@ -55,7 +55,7 @@ thread) so the sampler really runs, and none holds the attacker volume itself.
 | `intercept_hold` (responses, 0.2) | `crosswire-proxy/tests/limits_rss_intercept.rs::response_intercept_hold_flat_rss` |
 | Match-and-replace body buffer (0.2; `intercept_hold.min(capture_cap)`, spill on cap) | `crosswire-proxy/tests/limits_rss_rules.rs::rules_body_buffer_flat_rss` |
 | Match-and-replace output growth (0.2; body output ≤ max(input, hold limit) + 1 MiB, 10,000 hits per rule per message) | `crosswire-proxy/tests/limits_rss_rules.rs::rules_output_growth_flat_rss`; the engine bounds are unit-tested in `crosswire-rules/tests/limits.rs::{empty_match_hits_capped, body_output_capped_leaves_input, growth_does_not_compound_across_rules}` |
-| Match-and-replace recorded diffs (0.2; 1 MiB per message, then a `diffs-truncated` marker) | `crosswire-recorder-tests/tests/rules_diffs.rs::diffs_truncated_past_1_mib` |
+| Match-and-replace recorded diffs (0.2; 1 MiB per message, then a `diffs-truncated` marker) | `crosswire-recorder-tests/tests/rules_diffs.rs::diffs_truncated_past_1_mib`. The body stage charges its diff copies to the same 1 MiB while the rules run, so 256 rules each matching a whole 4 MiB body copy nothing past it (one marker, then changes without bytes; what is recorded is unchanged): `crosswire-rules/tests/limits.rs::{body_diff_copies_charged_to_the_diff_budget, whole_body_rules_copy_nothing_past_the_default_budget}`, `crosswire-proxy` `record::tests::a_marker_from_the_rules_ends_the_kept_diffs` |
 
 Rows bounded by a counter or refusal, not a buffer (no per-row RSS fixture; an
 attacker cannot make these grow memory because they hold no attacker bytes or

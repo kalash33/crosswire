@@ -1762,7 +1762,13 @@ fn reframe_body(
     let head_len = head.bytes().len();
     match body.framing {
         Framing::Chunked => {
-            let reason = out.changes.first()?.reason().clone();
+            // The first rule that hit, never the diff-budget marker.
+            let reason = out
+                .changes
+                .iter()
+                .find(|c| !crosswire_rules::is_diffs_truncated(c.reason()))?
+                .reason()
+                .clone();
             let wire = rechunk_single(&out.body, &body.trailers);
             let diff = whole_diff(body.wire.clone(), wire.clone(), head_len, reason);
             Some((head.clone(), wire, out.body, vec![diff]))

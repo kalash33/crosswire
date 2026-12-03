@@ -424,7 +424,7 @@ The worker process is the sandbox boundary and holds no secrets, only a scoped p
 | match-and-replace rule count / pattern / replacement / name / comment (0.2) | 256 / 4 KiB / 64 KiB / 128 B / 1 KiB | refuse the set | `422 rules_invalid` |
 | match-and-replace hits per rule per message / output size (0.2): body / head | 10,000 / max(input, hold limit) + 1 MiB / the head limit (64 KiB) | discard that rule's result on that message; the message goes on with the other rules' edits | `stats.capped` (an edited head over the head limit, or one that does not re-parse: `stats.failed`), per-rule outcome in the rule test |
 | match-and-replace body input (0.2) | `intercept_hold.min(capture_cap)` (4 MiB) | body rules skipped, body streams through unchanged (spill on cap) | `stats.skipped.too_large` |
-| recorded diffs per message (0.2) | 1 MiB | later diffs dropped, a `diffs-truncated` marker kept | `custom: diffs-truncated` diff |
+| recorded diffs per message (0.2) | 1 MiB | later diffs dropped, a `diffs-truncated` marker kept; the body rules stop copying diff bytes at the same bound while they run | `custom: diffs-truncated` diff |
 | match-and-replace import body (0.2) | 1 MiB | `413` before parsing | status |
 | search result cap / FTS per-body cap (v0.2a) | 10k / 1 MiB | stop with notice | notice |
 | WS per-subscriber event buffer | 10k | `lagged`, resync | event |

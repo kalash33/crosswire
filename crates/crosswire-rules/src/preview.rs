@@ -30,7 +30,7 @@ use crosswire_core::{Change, ChangeOp, Span};
 use crosswire_h1::{BodyFraming, Parser, ParserConfig, Progress, RawMessage, ResponseContext};
 use crosswire_model::ScopeState;
 
-use crate::apply::{body_rules_apply, offset_changes, RuleReport};
+use crate::apply::{body_rules_apply, is_diffs_truncated, offset_changes, RuleReport};
 use crate::compile::{Compiled, SkipReason};
 use crate::fixup::{content_length_fixup, rechunk_single};
 use crate::model::Side;
@@ -63,7 +63,10 @@ pub struct Preview {
     /// The message after every stage and fix-up: head, then body as framed.
     pub output: Vec<u8>,
     /// The changes, in application order; replaying them forward over the
-    /// input's message bytes gives `output`.
+    /// input's message bytes gives `output`. When the body stage's diff
+    /// budget ran out the list holds a
+    /// [`DIFFS_TRUNCATED`](crate::DIFFS_TRUNCATED) change and the later
+    /// changes carry positions only (replay is then refused).
     pub changes: Vec<Change>,
     /// One report per rule that ran (head rules, then body rules), in
     /// order, including body rules skipped by a buffering exclusion.
@@ -187,7 +190,12 @@ impl Compiled {
         let head_len = shown.bytes().len();
         let (head_bytes, new_wire) = match framing {
             Framing::Chunked => {
-                let reason = out.changes[0].reason().clone();
+                // Attributed to the first rule that hit, never the marker.
+                let reason = out
+                    .changes
+                    .iter()
+                    .find(|c| !is_diffs_truncated(c.reason()))
+                    .map_or_else(|| out.changes[0].reason().clone(), |c| c.reason().clone());
                 let new_wire = rechunk_single(&out.body, &rest[body.trailers.clone()]);
                 changes.push(Change::new(
                     ChangeOp::Replace,
