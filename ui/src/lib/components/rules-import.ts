@@ -22,9 +22,14 @@ export function parseImportText(text: string, size: number = text.length): Parse
   return { ok: true, document: doc as Record<string, unknown> };
 }
 
-/** The one-line result of an import. Imported rules always arrive disabled. */
-export function importSummary(r: RulesImportResult): string {
-  if (r.imported === 0) return 'Nothing was imported.';
+/**
+ * The one-line result of an import. Imported rules always arrive disabled. A
+ * replace that brought nothing still replaced the list, so it says so.
+ */
+export function importSummary(r: RulesImportResult, mode: 'append' | 'replace' = 'append'): string {
+  if (r.imported === 0) {
+    return mode === 'replace' ? 'Nothing was imported, and your previous rules were removed.' : 'Nothing was imported.';
+  }
   const rules = `${r.imported} ${r.imported === 1 ? 'rule' : 'rules'}`;
   const skipped = r.skipped.length > 0 ? `, skipped ${r.skipped.length}` : '';
   return `Imported ${rules}${skipped}. All of them are disabled: review them, then enable what you want.`;

@@ -121,7 +121,10 @@
     <span class="spacer"></span>
     <Button data-testid="rules-import-toggle" aria-expanded={importOpen} onclick={() => (importOpen = !importOpen)}>Import…</Button>
     <!-- A plain download link: the browser fetches the file with its session cookie. -->
-    <a class="export" href="/api/v1/rules/export" download="crosswire-rules.json" data-testid="rules-export">Export</a>
+    {#if !rules.loadError}
+      <!-- The saved rules (the server's copy), not unsaved edits. -->
+      <a class="export" href="/api/v1/rules/export" download="crosswire-rules.json" title="Download the saved rules" data-testid="rules-export">Export</a>
+    {/if}
     <span class="new">
       <Button
         data-testid="rule-new"

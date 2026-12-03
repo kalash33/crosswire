@@ -24,5 +24,9 @@ describe('importSummary', () => {
       'Imported 1 rule, skipped 1. All of them are disabled: review them, then enable what you want.',
     );
     expect(importSummary({ imported: 0, skipped: [] })).toBe('Nothing was imported.');
+    expect(importSummary({ imported: 0, skipped: [] }, 'append')).toBe('Nothing was imported.');
+    expect(importSummary({ imported: 0, skipped: [{ index: 0, reason: 'x' }] }, 'replace')).toBe(
+      'Nothing was imported, and your previous rules were removed.',
+    );
   });
 });

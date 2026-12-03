@@ -15,6 +15,8 @@
   let { onimported }: { onimported?: (count: number) => void } = $props();
 
   let mode = $state<'append' | 'replace'>('append');
+  /** The mode the shown result was imported with (the toggle may move since). */
+  let resultMode = $state<'append' | 'replace'>('append');
   let file = $state<File | null>(null);
   let busy = $state(false);
   let result = $state<RulesImportResult | null>(null);
@@ -40,7 +42,9 @@
         failure = parsed.error;
         return;
       }
-      result = await importRules({ document: parsed.document, mode });
+      const sent = mode;
+      result = await importRules({ document: parsed.document, mode: sent });
+      resultMode = sent;
       await rules.load();
       onimported?.(result.imported);
     } catch (e) {
@@ -87,12 +91,13 @@
 
   {#if result}
     <div class="done" data-testid="rules-import-result">
-      <p data-testid="rules-import-summary">{importSummary(result)}</p>
+      <p data-testid="rules-import-summary">{importSummary(result, resultMode)}</p>
       {#if result.skipped.length > 0}
         <p class="lbl">Skipped entries</p>
         <ul data-testid="rules-import-skipped">
           {#each result.skipped as s (s.index)}
-            <li data-testid="rules-import-skip">Entry {s.index}: {s.reason}</li>
+            <!-- 1-based, as the imported rules are named (`Burp rule N`). -->
+            <li data-testid="rules-import-skip">Entry {s.index + 1}: {s.reason}</li>
           {/each}
         </ul>
       {/if}

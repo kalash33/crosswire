@@ -375,7 +375,8 @@ test('import a Burp options file: rules arrive disabled, skips are listed with r
   });
   await page.getByTestId('rules-import-run').click();
   await expect(page.getByTestId('rules-import-summary')).toContainText('Imported 1 rule, skipped 1. All of them are disabled');
-  await expect(page.getByTestId('rules-import-skip')).toHaveText('Entry 1: rule type "request param name" is not supported');
+  // The server's index is 0-based; the list is 1-based, as `Burp rule N` names are.
+  await expect(page.getByTestId('rules-import-skip')).toHaveText('Entry 2: rule type "request param name" is not supported');
   expect(posts[0].mode).toBe('append');
   expect(posts[0].document).toEqual(burp);
   await expect(page.getByTestId('rules-imported-note')).toContainText('disabled');
