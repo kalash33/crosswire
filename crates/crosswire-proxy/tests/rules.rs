@@ -748,6 +748,11 @@ async fn over_cap_chunked_spills_unmodified() {
     .await;
     let got = r.send(&get(r.port(), "/big")).await;
     assert_eq!(got, upstream, "spilled bytes are the upstream bytes");
+    assert_eq!(
+        r.reservations(),
+        1,
+        "the reservation of a body that spilled is counted"
+    );
     assert_eq!(r.stats(1).skipped.too_large, 1);
     assert_eq!(r.stats(1).messages, 0);
     let ex = r.recorded(1).await;
@@ -1034,7 +1039,10 @@ async fn heavy_body_rule_does_not_stall_other_exchanges() {
         read_until(&mut slow, b"\r\n\r\n").await;
         tokio::time::Instant::now()
     });
-    // Wait until the slow body is buffered, so its pass has started.
+    // Wait until the slow body's buffer is reserved. Its bytes are already
+    // sent, so on this one thread the relay reads them and starts the pass
+    // as soon as this task next yields (sending /fast): inline, the pass
+    // would block /fast.
     let counters = Arc::clone(&r.h.counters);
     wait_for("the slow body buffered", move || {
         counters.rules_buffer_reservations.load(Ordering::Relaxed) >= 1

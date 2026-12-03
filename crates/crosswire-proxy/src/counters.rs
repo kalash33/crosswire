@@ -28,8 +28,10 @@ pub struct Counters {
     /// by the sink, or dropped because the recorder queue (1,024 records)
     /// was full.
     pub sink_full: AtomicU64,
-    /// Bodies the relay buffered (reserving their budget) because a
-    /// match-and-replace body rule may apply to them. Zero while no body
-    /// rule applies: the fast path reserves nothing.
+    /// Buffer reservations (for a hold or for the rules) the relay made for a
+    /// body while a match-and-replace body rule may apply to it, counted when the budget
+    /// is reserved (before any byte is read), so a body that later spills or
+    /// fails is counted too. Zero while no body rule applies: the fast path
+    /// reserves nothing.
     pub rules_buffer_reservations: AtomicU64,
 }
