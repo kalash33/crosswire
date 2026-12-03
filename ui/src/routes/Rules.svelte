@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import RuleEditor from '../lib/components/RuleEditor.svelte';
   import RuleTestPane from '../lib/components/RuleTestPane.svelte';
+  import RulesImport from '../lib/components/RulesImport.svelte';
   import { rules, STRIP_ACCEPT_ENCODING, targetLabel, type DraftRule } from '../lib/stores/rules.svelte';
   import { keymap } from '../lib/keymap';
   import { chordLabel } from '../lib/keymap-hints.svelte';
@@ -35,6 +36,8 @@
     return () => offs.forEach((off) => off());
   });
 
+  let importOpen = $state(false);
+  let importedCount = $state(0);
   let menuOpen = $state(false);
   let menuAnchor = $state<HTMLElement | null>(null);
 
@@ -116,6 +119,9 @@
     <Badge kind="neutral" value={`${rules.draft.length} rules`} />
     {#if rules.dirty}<span class="unsaved" data-testid="rules-unsaved">unsaved changes ●</span>{/if}
     <span class="spacer"></span>
+    <Button data-testid="rules-import-toggle" aria-expanded={importOpen} onclick={() => (importOpen = !importOpen)}>Import…</Button>
+    <!-- A plain download link: the browser fetches the file with its session cookie. -->
+    <a class="export" href="/api/v1/rules/export" download="crosswire-rules.json" data-testid="rules-export">Export</a>
     <span class="new">
       <Button
         data-testid="rule-new"
@@ -134,6 +140,18 @@
       >Save rules</Button
     >
   </header>
+
+  {#if importOpen}
+    <section class="card">
+      <RulesImport onimported={(n) => (importedCount = n)} />
+    </section>
+  {/if}
+
+  {#if importedCount > 0}
+    <p class="alert warn" role="status" data-testid="rules-imported-note">
+      {importedCount} imported {importedCount === 1 ? 'rule is' : 'rules are'} disabled (shown dimmed below). Review {importedCount === 1 ? 'it' : 'them'}, then enable and save.
+    </p>
+  {/if}
 
   {#if rules.loadError}
     <div class="alert warn" role="alert" data-testid="rules-load-error">
@@ -275,6 +293,24 @@
     background: var(--bg-elev);
     border: 1px solid var(--border);
     border-radius: var(--r-2);
+  }
+  .export {
+    display: inline-flex;
+    align-items: center;
+    height: var(--control-h-md);
+    padding: 0 var(--s-3);
+    color: var(--fg);
+    text-decoration: none;
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-1);
+  }
+  .export:hover {
+    background: var(--bg-hover);
+  }
+  .export:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
   .spacer {
     flex: 1 1 auto;

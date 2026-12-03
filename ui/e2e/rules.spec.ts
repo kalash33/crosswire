@@ -347,3 +347,89 @@ test('test pane: hostile output bytes, rule names and error text stay inert', as
   expect(live.injected).toBe(0);
   expect(violations).toEqual([]);
 });
+
+// ---- import and export ----------------------------------------------------------
+
+test('export is a static download link to the rules document', async ({ page }) => {
+  await mockRules(page);
+  await page.goto('/rules');
+  const link = page.getByTestId('rules-export');
+  await expect(link).toHaveAttribute('href', '/api/v1/rules/export');
+  await expect(link).toHaveAttribute('download', /.+/);
+});
+
+test('import a Burp options file: rules arrive disabled, skips are listed with reasons', async ({ page }) => {
+  const s = await mockRules(page);
+  const posts: { document: Record<string, unknown>; mode: string }[] = [];
+  await page.route(/\/api\/v1\/rules\/import$/, (r) => {
+    const b = r.request().postDataJSON() as { document: Record<string, unknown>; mode: string };
+    posts.push(b);
+    s.rules = [...s.rules, rule('01JD0000000000000000000009', { name: 'from burp', enabled: false })];
+    return r.fulfill({ status: 200, json: { imported: 1, skipped: [{ index: 1, reason: 'rule type "request param name" is not supported' }] } });
+  });
+  await page.goto('/rules');
+  await page.getByTestId('rules-import-toggle').click();
+  const burp = { proxy: { match_replace_rules: [{ rule_type: 'request_header', string_match: 'a', string_replace: 'b', enabled: true }] } };
+  await page.getByTestId('rules-import-file').setInputFiles({
+    name: 'user-options.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(burp)),
+  });
+  await page.getByTestId('rules-import-run').click();
+  await expect(page.getByTestId('rules-import-summary')).toContainText('Imported 1 rule, skipped 1. All of them are disabled');
+  await expect(page.getByTestId('rules-import-skip')).toHaveText('Entry 1: rule type "request param name" is not supported');
+  expect(posts[0].mode).toBe('append');
+  expect(posts[0].document).toEqual(burp);
+  await expect(page.getByTestId('rules-imported-note')).toContainText('disabled');
+  await expect(rows(page)).toHaveCount(3);
+  await expect(rows(page).nth(2)).toHaveAttribute('data-enabled', 'false');
+  await expect(rows(page).nth(2)).toContainText('from burp');
+});
+
+test('import: replace mode warns and is sent, a refused file shows the reasons, a non-JSON file is not sent', async ({ page }) => {
+  await mockRules(page);
+  const posts: { mode: string }[] = [];
+  await page.route(/\/api\/v1\/rules\/import$/, (r) => {
+    posts.push(r.request().postDataJSON());
+    return r.fulfill({
+      status: 422,
+      json: { error: { code: 'rules_invalid', message: 'the rules were not saved: 1 rule error', errors: [{ rule_id: ID1, field: 'match.pattern', code: 'regex_invalid', message: 'bad <i>x</i>' }] } },
+    });
+  });
+  await page.goto('/rules');
+  await page.getByTestId('rules-import-toggle').click();
+  await page.getByTestId('import-mode-replace').click();
+  await expect(page.getByTestId('import-replace-warning')).toBeVisible();
+
+  await page.getByTestId('rules-import-file').setInputFiles({ name: 'bad.txt', mimeType: 'text/plain', buffer: Buffer.from('not json') });
+  await page.getByTestId('rules-import-run').click();
+  await expect(page.getByTestId('rules-import-error')).toContainText('not JSON');
+  expect(posts).toHaveLength(0);
+
+  await page.getByTestId('rules-import-file').setInputFiles({ name: 'r.json', mimeType: 'application/json', buffer: Buffer.from('{"version":1,"rules":[]}') });
+  await page.getByTestId('rules-import-run').click();
+  await expect(page.getByTestId('rules-import-error')).toContainText('bad <i>x</i>');
+  await expect(page.getByTestId('rules-import-error').locator('i')).toHaveCount(0);
+  expect(posts[0].mode).toBe('replace');
+});
+
+test('import: hostile skip reasons are inert text', async ({ page, baseURL }) => {
+  const origin = new URL(baseURL!).origin;
+  const violations = watch(page, origin);
+  const evil = XSS_CORPUS.map((p) => p.value).join(' ');
+  await mockRules(page);
+  await page.route(/\/api\/v1\/rules\/import$/, (r) =>
+    r.fulfill({ status: 200, json: { imported: 0, skipped: [{ index: 0, reason: evil }] } }),
+  );
+  await page.goto('/');
+  await page.getByTestId('nav-match-replace').click();
+  await page.getByTestId('rules-import-toggle').click();
+  await page.getByTestId('rules-import-file').setInputFiles({ name: 'r.json', mimeType: 'application/json', buffer: Buffer.from('{}') });
+  await page.getByTestId('rules-import-run').click();
+  await expect(page.getByTestId('rules-import-skip')).toContainText(XSS_CORPUS[0].value);
+  await page.mouse.move(5, 5);
+  await page.mouse.move(300, 300);
+  await page.waitForTimeout(400);
+  const live = await liveProbe(page);
+  expect(live.pwned).toBe(0);
+  expect(live.injected).toBe(0);
+  expect(violations).toEqual([]);
+});
