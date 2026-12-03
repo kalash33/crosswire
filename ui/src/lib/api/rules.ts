@@ -73,3 +73,18 @@ export function testRules(body: RuleTestBody): Promise<RuleTestResult> {
 export function importRules(body: RulesImportBody): Promise<RulesImportResult> {
   return apiSend<RulesImportResult>('POST', `${BASE}/import`, body);
 }
+
+/** One recorded exchange as the test pane's picker lists it. */
+export interface PickRow {
+  id: string;
+  method: string | null;
+  host: string | null;
+  path: string | null;
+  status: number | null;
+}
+
+/** The newest recorded exchanges, for picking a rule-test message. */
+export async function recentExchanges(limit = 50): Promise<PickRow[]> {
+  const page = await apiGet<{ items: PickRow[] }>('/api/v1/exchanges', { limit });
+  return page.items ?? [];
+}

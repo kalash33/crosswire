@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { mockApp, mockEvents } from './fixtures/app-mock';
+import { mockApp, mockEvents, row } from './fixtures/app-mock';
 import { XSS_CORPUS } from './fixtures/xss-corpus';
 import { watch, liveProbe } from './fixtures/xss-detect';
 
@@ -30,9 +30,9 @@ interface Server {
   enabledPuts: boolean[];
 }
 
-async function mockRules(page: Page, init: Partial<Server> = {}): Promise<Server> {
+async function mockRules(page: Page, init: Partial<Server> = {}, rowIds: string[] = []): Promise<Server> {
   const s: Server = { enabled: true, rules: [rule(ID1), rule(ID2, { enabled: false })], puts: [], enabledPuts: [], ...init };
-  await mockApp(page);
+  await mockApp(page, { rows: () => rowIds.map((id) => row(id)) });
   await page.route(/\/api\/v1\/rules$/, (r) => {
     const req = r.request();
     if (req.method() === 'GET') {
@@ -240,6 +240,107 @@ test('hostile rule name, comment and pattern are inert text', async ({ page, bas
   await page.mouse.move(5, 5);
   await page.mouse.move(300, 300);
   await page.keyboard.press('Tab');
+  await page.waitForTimeout(400);
+  const live = await liveProbe(page);
+  expect(live.pwned).toBe(0);
+  expect(live.injected).toBe(0);
+  expect(violations).toEqual([]);
+});
+
+// ---- the test pane ----------------------------------------------------------
+
+const EX = '01HZZZZZZZZZZZZZZZZZZZZTEST';
+const b64 = (t: string) => Buffer.from(t, 'latin1').toString('base64');
+const OUT = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nbye-ok';
+
+function testResult(over: Record<string, unknown> = {}) {
+  return {
+    output: b64(OUT),
+    changes: [{ op: 'replace', start: 40, end: 46, reason: { 'match-replace': { rule: ID1 } } }],
+    per_rule: [{ id: ID1, outcome: 'applied', hits: 1 }, { id: ID2, outcome: 'skipped', hits: 0, detail: 'encoded' }],
+    elapsed_us: 210,
+    truncated_input: false,
+    changes_truncated: false,
+    ...over,
+  };
+}
+
+test('test pane: runs the draft on a recorded exchange and shows output, changes and outcomes', async ({ page }) => {
+  await mockRules(page, {}, [EX]);
+  const bodies: Record<string, any>[] = [];
+  await page.route(/\/api\/v1\/rules\/test$/, (r) => {
+    bodies.push(r.request().postDataJSON());
+    return r.fulfill({ status: 200, json: testResult() });
+  });
+  await page.goto('/rules');
+  await expect(page.getByTestId('test-exchange')).toHaveValue(EX);
+  await page.getByTestId('rule-name').fill('draft name'); // unsaved: the draft is what runs
+  await page.getByTestId('test-run').click();
+  await expect(page.getByTestId('test-output').locator('.cm-content')).toContainText('bye-ok');
+  await expect(page.getByTestId('test-change')).toHaveText('replace 40–46 · draft name');
+  await expect(page.getByTestId('test-outcome')).toHaveText(['draft name: applied (1 hit)', 'rule 2: skipped (encoded)']);
+  await expect(page.getByTestId('test-summary')).toContainText('1 change');
+  expect(bodies[0].source).toEqual({ exchange: EX, side: 'response' });
+  expect(bodies[0].only).toEqual([ID1]);
+  expect(bodies[0].include_disabled).toBe(true);
+  expect(bodies[0].rules.rules[0].name).toBe('draft name');
+});
+
+test('test pane: pasted raw message and Ctrl+Enter from a field; notices for truncation', async ({ page }) => {
+  await mockRules(page);
+  const bodies: Record<string, any>[] = [];
+  await page.route(/\/api\/v1\/rules\/test$/, (r) => {
+    bodies.push(r.request().postDataJSON());
+    return r.fulfill({ status: 200, json: testResult({ truncated_input: true, changes_truncated: true }) });
+  });
+  await page.goto('/rules');
+  await page.getByTestId('test-src-raw').click();
+  await page.getByTestId('test-raw').fill('GET /x HTTP/1.1\nHost: a.example');
+  await page.getByTestId('test-raw-kind').selectOption('request');
+  await page.getByTestId('test-raw').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect(page.getByTestId('test-output')).toBeVisible();
+  await expect(page.getByTestId('test-truncated-input')).toBeVisible();
+  await expect(page.getByTestId('test-changes-truncated')).toBeVisible();
+  expect(Buffer.from(bodies[0].source.raw, 'base64').toString('latin1')).toBe('GET /x HTTP/1.1\r\nHost: a.example\r\n\r\n');
+  expect(bodies[0].source.kind).toBe('request');
+});
+
+test('test pane: a refused draft shows the server message as text', async ({ page }) => {
+  await mockRules(page, {}, [EX]);
+  await page.route(/\/api\/v1\/rules\/test$/, (r) =>
+    r.fulfill({
+      status: 422,
+      json: { error: { code: 'rules_invalid', message: 'the rules were not saved: 1 rule error', errors: [{ rule_id: ID1, field: 'match.pattern', code: 'regex_invalid', message: 'unclosed <b>group</b>' }] } },
+    }),
+  );
+  await page.goto('/rules');
+  await page.getByTestId('test-run').click();
+  await expect(page.getByTestId('test-error')).toContainText('unclosed <b>group</b>');
+  await expect(page.getByTestId('test-error').locator('b')).toHaveCount(0);
+});
+
+test('test pane: hostile output bytes, rule names and error text stay inert', async ({ page, baseURL }) => {
+  const origin = new URL(baseURL!).origin;
+  const violations = watch(page, origin);
+  const evil = XSS_CORPUS.map((p) => p.value).join(' ');
+  await mockRules(page, { rules: [rule(ID1, { name: evil })] }, [EX]);
+  await page.route(/\/api\/v1\/rules\/test$/, (r) =>
+    r.fulfill({
+      status: 200,
+      json: testResult({
+        output: b64(`HTTP/1.1 200 OK\r\n\r\n${evil}`),
+        per_rule: [{ id: ID1, outcome: 'failed', hits: 0, detail: evil }],
+      }),
+    }),
+  );
+  await page.goto('/');
+  await page.getByTestId('nav-match-replace').click();
+  await page.getByTestId('test-run').click();
+  await expect(page.getByTestId('test-output').locator('.cm-content')).toContainText(XSS_CORPUS[0].value);
+  await expect(page.getByTestId('test-outcome')).toContainText(XSS_CORPUS[1].value);
+  await page.mouse.move(5, 5);
+  await page.mouse.move(300, 300);
   await page.waitForTimeout(400);
   const live = await liveProbe(page);
   expect(live.pwned).toBe(0);

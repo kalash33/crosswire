@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import RuleEditor from '../lib/components/RuleEditor.svelte';
+  import RuleTestPane from '../lib/components/RuleTestPane.svelte';
   import { rules, STRIP_ACCEPT_ENCODING, targetLabel, type DraftRule } from '../lib/stores/rules.svelte';
   import { keymap } from '../lib/keymap';
   import { chordLabel } from '../lib/keymap-hints.svelte';
@@ -244,11 +245,16 @@
   </section>
 
   {#if rules.selected}
-    <section class="card">
-      {#key rules.selected.id}
-        <RuleEditor rule={rules.selected} index={selectedIndex} total={rules.draft.length} />
-      {/key}
-    </section>
+    <div class="work">
+      <section class="card">
+        {#key rules.selected.id}
+          <RuleEditor rule={rules.selected} index={selectedIndex} total={rules.draft.length} />
+        {/key}
+      </section>
+      <section class="card">
+        <RuleTestPane ruleId={rules.selected.id} />
+      </section>
+    </div>
   {/if}
 </div>
 
@@ -328,6 +334,12 @@
   .unsaved {
     color: var(--warn-fg);
     font-size: var(--fs-sm);
+  }
+  .work {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr));
+    gap: var(--s-3);
+    align-items: start;
   }
   .card {
     padding: var(--s-3) var(--s-4);
