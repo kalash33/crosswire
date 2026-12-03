@@ -40,6 +40,11 @@ describe('keymap defaults (Burp-consistent)', () => {
         'focus-search',
         'find',
         'intercept-response',
+        'rule-new',
+        'rule-toggle',
+        'rule-move-up',
+        'rule-move-down',
+        'rule-test',
       ].sort(),
     );
     expect(DEFAULT_BINDINGS).toEqual({
@@ -57,6 +62,11 @@ describe('keymap defaults (Burp-consistent)', () => {
       'focus-search': '/',
       find: 'ctrl+f',
       'intercept-response': 'alt+r',
+      'rule-new': 'alt+n',
+      'rule-toggle': 'alt+e',
+      'rule-move-up': 'alt+arrowup',
+      'rule-move-down': 'alt+arrowdown',
+      'rule-test': 'ctrl+enter',
     });
     expect(ACTION_LABELS['focus-search']).toBe('Focus the History search');
     expect(ACTION_LABELS.find).toBe('Find in the message');
@@ -414,14 +424,16 @@ describe('keymap scopes', () => {
   });
 
   it('lists the scopes in display order with labels', () => {
-    expect([...SCOPES]).toEqual(['global', 'history', 'repeater', 'intercept', 'viewer']);
+    expect([...SCOPES]).toEqual(['global', 'history', 'repeater', 'intercept', 'rules', 'viewer']);
     expect(SCOPE_LABELS).toEqual({
       global: 'Everywhere',
       history: 'History',
       repeater: 'Repeater',
       intercept: 'Intercept',
+      rules: 'Match & replace',
       viewer: 'Message viewer',
     });
+    expect(PARENTS.rules).toEqual(['global']);
     expect(PARENTS.viewer).toEqual(['history', 'repeater', 'global']);
   });
 
@@ -440,6 +452,11 @@ describe('keymap scopes', () => {
       forward: 'intercept',
       drop: 'intercept',
       'intercept-response': 'intercept',
+      'rule-new': 'rules',
+      'rule-toggle': 'rules',
+      'rule-move-up': 'rules',
+      'rule-move-down': 'rules',
+      'rule-test': 'rules',
       find: 'viewer',
     });
     for (const a of ACTIONS) expect(SCOPES).toContain(ACTION_SCOPES[a]);
@@ -464,6 +481,8 @@ describe('keymap scopes', () => {
     expect(coActive('viewer', 'repeater')).toBe(true);
     expect(coActive('viewer', 'intercept')).toBe(false);
     expect(coActive('intercept', 'viewer')).toBe(false);
+    expect(coActive('rules', 'viewer')).toBe(false);
+    expect(coActive('rules', 'intercept')).toBe(false);
     expect(coActive('history', 'repeater')).toBe(false);
     expect(coActive('history', 'intercept')).toBe(false);
     expect(coActive('repeater', 'intercept')).toBe(false);
@@ -486,10 +505,54 @@ describe('keymap scopes', () => {
     expect(clashes).toEqual([]);
   });
 
+  it('the rules chords resolve from events, work inside fields, and are not browser-reserved', () => {
+    expect(chordFromEvent(key({ key: 'n', code: 'KeyN', altKey: true }))).toBe('alt+n');
+    expect(chordFromEvent(key({ key: 'ArrowUp', code: 'ArrowUp', altKey: true }))).toBe('alt+arrowup');
+    expect(chordFromEvent(key({ key: 'Enter', code: 'Enter', ctrlKey: true }))).toBe('ctrl+enter');
+    const km = createKeymap();
+    for (const a of ['rule-new', 'rule-toggle', 'rule-move-up', 'rule-move-down', 'rule-test'] as const) {
+      expect(km.validateChord(DEFAULT_BINDINGS[a], a)).toEqual({ ok: true });
+    }
+  });
+
+  it('a rules chord fires only on the rules route, inside a field too', () => {
+    const km = createKeymap();
+    const onNew = vi.fn();
+    km.register('rule-new', onNew);
+    const input = document.createElement('input');
+    document.body.append(input);
+    const alt = { key: 'n', code: 'KeyN', altKey: true, bubbles: true, cancelable: true };
+    input.addEventListener('keydown', (e) => km.dispatch(e, 'history'), { once: true });
+    input.dispatchEvent(new KeyboardEvent('keydown', alt));
+    expect(onNew).not.toHaveBeenCalled();
+    input.addEventListener('keydown', (e) => km.dispatch(e, 'rules'), { once: true });
+    const ev = new KeyboardEvent('keydown', alt);
+    input.dispatchEvent(ev);
+    expect(onNew).toHaveBeenCalledTimes(1);
+    expect(ev.defaultPrevented).toBe(true);
+  });
+
+  it('rules overrides survive a reload, and a chord moved off a default is not a clash', () => {
+    const key = 'test.keymap.rules';
+    localStorage.setItem(key, JSON.stringify({ 'rule-new': 'ctrl+alt+n', 'rule-test': 'ctrl+shift+enter' }));
+    const km = createKeymap(DEFAULT_BINDINGS, { storageKey: key });
+    localStorage.removeItem(key);
+    expect(km.chordFor('rule-new')).toBe('ctrl+alt+n');
+    expect(km.chordFor('rule-test')).toBe('ctrl+shift+enter');
+    expect(km.isOverridden('rule-new')).toBe(true);
+    // An override of an older action onto a rules default (disjoint scope) is kept.
+    localStorage.setItem(key, JSON.stringify({ forward: 'alt+n' }));
+    const km2 = createKeymap(DEFAULT_BINDINGS, { storageKey: key });
+    localStorage.removeItem(key);
+    expect(km2.chordFor('forward')).toBe('alt+n');
+    expect(km2.chordFor('rule-new')).toBe('alt+n');
+  });
+
   it('maps router paths to route scopes', () => {
     expect(routeScopeFor('/')).toBe('history');
     expect(routeScopeFor('/repeater')).toBe('repeater');
     expect(routeScopeFor('/intercept')).toBe('intercept');
+    expect(routeScopeFor('/rules')).toBe('rules');
     expect(routeScopeFor('/settings')).toBeNull();
     expect(routeScopeFor('/decoder')).toBeNull();
   });

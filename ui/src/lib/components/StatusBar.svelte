@@ -7,6 +7,8 @@
   import { intercept } from '../stores/intercept.svelte';
 
   import { scope } from '../stores/scope.svelte';
+  import { rules } from '../stores/rules.svelte';
+  import { router } from '../router.svelte';
   import { connection } from '../stores/connection.svelte';
 
   let counts = $state<CountsDto | null>(null);
@@ -35,12 +37,15 @@
     void connection.load();
     // The shared intercept store keeps itself in sync (events + lagged).
     intercept.start();
+    // The M&R chip follows the rules store (its own events keep it current).
+    rules.start();
     const off = events.subscribe((e) => {
       if (e.type === 'committed') void refreshCounts();
     }, refreshAll);
     return () => {
       off();
       intercept.stop();
+      rules.stop();
     };
   });
 
@@ -86,6 +91,15 @@
   >
     {intercept.enabled ? 'Turn intercept off' : 'Turn intercept on'}
   </button>
+  {#if rules.activeCount > 0}
+    <button
+      type="button"
+      class="item chip"
+      data-testid="status-rules"
+      title="Match and replace is rewriting traffic. Open the rules."
+      onclick={() => router.navigate('/rules')}
+    >M&amp;R: {rules.activeCount} active</button>
+  {/if}
   <span class="item" data-testid="status-scope">Scope {scopeLabel}{#if scope.strictKnown} · strict {scope.enforceStrict ? 'ON' : 'OFF'}{/if}</span>
   <span class="item counts" data-testid="status-counts">
     {#if counts}History {counts.history} · Repeater {counts.repeater}{:else}Counts …{/if}
@@ -154,6 +168,20 @@
   }
   .toggle:hover:not(:disabled) {
     background: var(--bg-hover);
+  }
+  .chip {
+    height: 20px;
+    padding: 0 var(--s-2);
+    font: inherit;
+    font-size: var(--fs-xs);
+    color: var(--warn-fg);
+    background: var(--warn-bg);
+    border: 1px solid var(--warn);
+    border-radius: var(--r-1);
+    cursor: pointer;
+  }
+  .chip:hover {
+    color: var(--fg);
   }
   .error {
     color: var(--danger);

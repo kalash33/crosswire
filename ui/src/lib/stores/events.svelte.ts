@@ -1,7 +1,7 @@
 // Live event stream: ONE same-origin WebSocket to /api/v1/events. The
 // HttpOnly session cookie authenticates the upgrade, so no token is sent.
 // Frame vocabulary mirrors crosswire_model::Event (serde tag = "type",
-// kebab-case) plus the API-level `intercept` frame (no `seq`).
+// kebab-case) plus the API-level `intercept` and `rules` frames (no `seq`).
 
 export type Event =
   | { type: 'received'; id: string; seq: number }
@@ -10,7 +10,8 @@ export type Event =
   | { type: 'error'; detail: string; seq: number }
   | { type: 'limit-exceeded'; detail: string; seq: number }
   | { type: 'lagged'; missed: number; seq: number }
-  | { type: 'intercept'; held: number };
+  | { type: 'intercept'; held: number }
+  | { type: 'rules'; version: number };
 
 const KNOWN = new Set([
   'received',
@@ -20,6 +21,7 @@ const KNOWN = new Set([
   'limit-exceeded',
   'lagged',
   'intercept',
+  'rules',
 ]);
 
 export interface EventStoreOptions {

@@ -8,6 +8,7 @@ export type IconName =
   | 'repeater'
   | 'intercept'
   | 'scope'
+  | 'rules'
   | 'decoder'
   | 'settings'
   | 'send'
@@ -48,6 +49,7 @@ export const ICONS: Readonly<Record<IconName, readonly string[]>> = {
   repeater: ['M2.5 6h9l-2.25-2.25', 'M13.5 10h-9l2.25 2.25'],
   intercept: ['M1.75 8h7.5', 'M6.75 5.25 9.5 8l-2.75 2.75', 'M12.75 2.75v10.5'],
   scope: [circle(8, 8, 5), circle(8, 8, 1.75), 'M8 1v2.25M8 12.75V15M1 8h2.25M12.75 8H15'],
+  rules: ['M2.5 4h8', 'M8.25 1.75 10.5 4 8.25 6.25', 'M13.5 12h-8', 'M7.75 9.75 5.5 12l2.25 2.25'],
   decoder: ['M3.5 2.75v4.5', 'M8.75 2.75h3.5v4.5h-3.5z', 'M3.75 8.75h3.5v4.5h-3.5z', 'M12.5 8.75v4.5'],
   settings: ['M2 4.5h3M8 4.5h6', 'M2 11.5h7M12 11.5h2', circle(6.5, 4.5, 1.5), circle(10.5, 11.5, 1.5)],
   send: ['M14.25 1.75 7 9', 'M14.25 1.75 9.75 14.25 7 9 1.75 6.25z'],

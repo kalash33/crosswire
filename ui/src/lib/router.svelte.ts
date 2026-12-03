@@ -47,6 +47,7 @@ export const routes: readonly RouteDef[] = [
   { path: '/repeater', label: 'Repeater' },
   { path: '/intercept', label: 'Intercept' },
   { path: '/scope', label: 'Scope' },
+  { path: '/rules', label: 'Match & replace' },
   { path: '/decoder', label: 'Decoder' },
   { path: '/settings', label: 'Settings' },
 ];

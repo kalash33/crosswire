@@ -48,6 +48,13 @@ export async function mockApp(page: Page, opts: MockOptions = {}): Promise<void>
     r.fulfill({ status: 200, json: { include: [], exclude: [] } }),
   );
   await page.route(/\/api\/v1\/repeater\/tabs$/, (r) => r.fulfill({ status: 200, json: [] }));
+  // The M&R status chip reads the rules on every page: an empty, switched-off set.
+  await page.route(/\/api\/v1\/rules$/, (r) =>
+    r.fulfill({
+      status: 200,
+      json: { format: 'crosswire.match-replace', version: 1, enabled: false, rules: [], stats: {} },
+    }),
+  );
   await page.route(/\/api\/v1\/intercept$/, (r) =>
     r.fulfill({ status: 200, json: { enabled: false, rules: RULES, held: [] } }),
   );
