@@ -487,7 +487,8 @@ A document:
   `Content-Length` is fixed, and a chunked body is sent as one chunk with its
   trailers. A rule that changes `Content-Length`, `Transfer-Encoding` or
   `Connection` closes the connection after the exchange.
-- Body rules skip a body over 4 MiB, a compressed response, a streaming
+- Body rules skip a body over the hold limit (4 MiB, or `--capture-cap`
+  when that is lower), a compressed response, a streaming
   response (`text/event-stream`), a chunked request and a request that
   expects `100-continue`; each skip is counted in `stats`.
 - Limits: 256 rules, a pattern up to 4 KiB, a replacement up to 64 KiB,

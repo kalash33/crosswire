@@ -77,7 +77,8 @@ run in list order. A few things differ:
   `Content-Length` is fixed for you.
 - **Every change is recorded.** History shows what each rule changed in a
   collapsible **Edits** section under the exchange, and the bytes the browser
-  sent or received can be recovered from them.
+  sent or received can be recovered from them (up to 1 MiB of recorded
+  changes per message; past that the list is marked as cut).
 - **Test before you enable.** The test pane runs your unsaved draft on a
   recorded exchange or pasted bytes and shows the output, each change and what
   every rule did, without sending anything (Ctrl+Enter).
