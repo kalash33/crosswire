@@ -1036,7 +1036,22 @@ async fn heavy_body_rule_does_not_stall_other_exchanges() {
 
     let mut slow = r.open(&get_ka(r.port(), "/slow")).await;
     let slow_task = tokio::spawn(async move {
-        read_until(&mut slow, b"\r\n\r\n").await;
+        // The slow pass takes seconds in a debug build on a loaded machine,
+        // so this read has a longer limit than the shared five seconds. The
+        // ordering assertion below is what the test checks.
+        use tokio::io::AsyncReadExt;
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 8192];
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match slow.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await
+        .expect("slow response head in time");
         tokio::time::Instant::now()
     });
     // Wait until the slow body's buffer is reserved. Its bytes are already
