@@ -9,7 +9,8 @@ run, see the [README](../README.md).
 
 | In Burp | In Crosswire | Notes |
 |---|---|---|
-| Proxy (intercept) | **Intercept** | Request intercept: hold, edit, forward, drop, forward-all. Starts disabled. Response intercept is not yet built (planned for 0.2). |
+| Proxy (intercept) | **Intercept** | Hold, edit, forward, drop and forward-all for requests and responses. Starts disabled. Tick **Intercept response** on a held request (Alt+R), or turn on **Hold responses** in the rules. |
+| Proxy > Match and replace | **Match & replace** | Ordered rules on the start line, header lines or body of either side, literal or regex. Burp's rules import directly; see below. |
 | Proxy > HTTP history | **History** | Every exchange, byte for byte, with Pretty, Raw, Headers and Hex tabs, search, filters, tags and notes. |
 | Repeater | **Repeater** | Raw and assisted modes, tabs, a send history per tab. |
 | Comparer | **Repeater: Compare with previous** | Line diff of two responses from the same tab (capped at 2 MiB a side). There is no free-form two-item comparer. |
@@ -54,6 +55,72 @@ it).
    project is a directory (SQLite plus content packs) that survives a crash;
    copy it, archive it or open it again later.
 
+## Match and replace
+
+The **Match & replace** view (`/rules`) works much like Burp's table: each
+rule has a target (request or response first line, header or body), a
+literal or a regex, a replacement and its own on/off switch, and the rules
+run in list order. A few things differ:
+
+- **Scope.** A rule applies to in-scope traffic by default (and to
+  everything while no scope is set); set **Applies to** to `all` to match
+  Burp, where rules ignore scope.
+- **Regex dialect.** Patterns are Rust `regex` syntax, which runs in linear
+  time: no look-around and no back-references. A replacement uses `$1` or
+  `${1}` for a group and `$$` for a literal `$`.
+- **Header rules** match one field line at a time (`^` and `$` anchor the
+  line). An empty pattern adds the replacement as a new header, as in Burp,
+  and a header line that ends up empty is removed.
+- **Body rules** see the de-chunked body and leave it alone when it is
+  compressed, larger than 4 MiB, a stream (`text/event-stream`) or a chunked
+  request; each skip is counted next to the rule. After a change the
+  `Content-Length` is fixed for you.
+- **Every change is recorded.** History shows what each rule changed in a
+  collapsible **Edits** section under the exchange, and the bytes the browser
+  sent or received can be recovered from them (up to 1 MiB of recorded
+  changes per message; past that the list is marked as cut).
+- **Test before you enable.** The test pane runs your unsaved draft on a
+  recorded exchange or pasted bytes and shows the output, each change and what
+  every rule did, without sending anything (Ctrl+Enter).
+- **One master switch** turns every rule off at once, and the status bar shows
+  `M&R: N active` whenever rules are live.
+
+Keys in the view: Alt+N adds a rule, Alt+E switches the selected rule on or
+off, Alt+Up and Alt+Down move it.
+
+### Importing Burp rules
+
+**Import…** in the Match & replace view takes a Burp Suite user- or
+project-options JSON file (the file Burp saves its user or project settings
+to) and reads its `proxy.match_replace_rules`. Export
+from Crosswire with **Export** (`crosswire-rules.json`), which imports back
+into another project the same way.
+
+Every imported rule arrives **disabled**, whatever it was in Burp: read
+through them, then switch on the ones you want. **Append** adds them after
+your rules; **Replace** swaps the list.
+
+| Burp | Crosswire |
+|---|---|
+| Request / response first line, header, body | the same target |
+| Request parameter name or value, WebSocket rule types | skipped, with the reason listed |
+| Literal (`is_simple_match`) | `literal`, case-sensitive; each `$` in the replacement is doubled |
+| Regex | `regex`, case-sensitive (an inline `(?i)` still works); Java's `\$` and `\\` in the replacement are rewritten |
+| A regex Rust cannot run (look-around, back-references) or a `${name}` group | skipped, with the reason listed |
+| Comment | the rule's comment and its name |
+| Enabled | ignored: imported rules are disabled |
+| (no per-rule scope in Burp) | `in-scope` |
+
+### Getting uncompressed bodies
+
+Body rules skip compressed responses, because a rule on gzip bytes would
+match nothing useful. Burp users often add a rule that removes
+`Accept-Encoding` from requests so servers answer uncompressed. In
+Crosswire it is one click: **New rule > Strip Accept-Encoding (in scope)**
+adds a request-header rule matching `^Accept-Encoding:.*$` with an empty
+replacement, which removes the header. It arrives disabled; switch it on
+together with the body rules that need it.
+
 ## Keyboard shortcuts
 
 Defaults follow Burp's where the browser allows it. Ctrl is the modifier on every
@@ -67,6 +134,7 @@ conflicts.
 | Send (in Repeater) | Ctrl+Space | Ctrl+Space |
 | Forward (Intercept) | Ctrl+F | Ctrl+F |
 | Drop (Intercept) | Ctrl+D | Ctrl+D |
+| Intercept response (on a held request) | Alt+R | |
 | Toggle intercept | Ctrl+I | Ctrl+T, which browsers reserve for a new tab |
 | Decode selection | Ctrl+Shift+D | no default |
 | Next / previous tab | Ctrl+Shift+] / Ctrl+Shift+[ | same |

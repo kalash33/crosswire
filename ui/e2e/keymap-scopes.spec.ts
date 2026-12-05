@@ -160,6 +160,7 @@ test('Settings groups shortcuts by scope in order', async ({ page }) => {
     'History',
     'Repeater',
     'Intercept',
+    'Match & replace',
     'Message viewer',
   ]);
   const members: Record<string, string[]> = {
@@ -167,6 +168,7 @@ test('Settings groups shortcuts by scope in order', async ({ page }) => {
     history: ['focus-search'],
     repeater: ['send', 'tab-next', 'tab-prev'],
     intercept: ['forward', 'drop', 'intercept-response'],
+    rules: ['rule-new', 'rule-toggle', 'rule-move-up', 'rule-move-down', 'rule-test'],
     viewer: ['find'],
   };
   for (const [scope, actions] of Object.entries(members)) {
@@ -201,6 +203,7 @@ test('the ? sheet groups shortcuts by scope and lists the History list keys', as
     'History',
     'Repeater',
     'Intercept',
+    'Match & replace',
     'Message viewer',
     'History list',
   ]);
@@ -323,4 +326,23 @@ test('remapping Focus-search to Alt+/ makes / inert and Alt+/ focus the search',
   await expect(search).not.toBeFocused();
   await page.keyboard.press('Alt+Slash');
   await expect(search).toBeFocused();
+});
+
+test('rules chords: Alt+N does nothing outside Match & replace, and conflicts are per scope', async ({ page }) => {
+  await mockKeys(page);
+  await page.goto('/');
+  await page.keyboard.press('Alt+n');
+  await expect(page.getByTestId('rules-view')).toHaveCount(0);
+
+  await page.goto('/settings');
+  // Ctrl+R is the global Send to Repeater: co-active with every scope.
+  await page.getByTestId('shortcut-change-rule-new').click();
+  await page.keyboard.press('Control+KeyR');
+  await expect(page.getByTestId('shortcut-error-rule-new')).toContainText('already used by "Send to Repeater"');
+  await page.keyboard.press('Escape');
+  // Ctrl+F is Forward's (Intercept) and Find's (viewer): both disjoint from rules.
+  await page.getByTestId('shortcut-change-rule-test').click();
+  await page.keyboard.press('Control+KeyF');
+  await expect(shortcutRow(page, 'rule-test').locator('kbd')).toHaveText('Ctrl+F');
+  await expect(page.getByTestId('shortcut-error-rule-test')).toHaveCount(0);
 });

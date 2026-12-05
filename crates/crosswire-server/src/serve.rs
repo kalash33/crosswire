@@ -220,7 +220,7 @@ async fn serve_with_store(
     // The match-and-replace rules `PUT /rules` last persisted (none, with a
     // load error the API reports, when the stored value does not load). The
     // proxy and the API share this one state, so a swap reaches the relay.
-    let rules = Arc::new(api_cmd::load_rules(&control)?);
+    let rules = Arc::new(api_cmd::load_rules(&control)?.with_proxy_limits(limits.clone()));
 
     let deps = ProxyDeps {
         issuer: Arc::new(LeafIssuer::new(Arc::clone(&ca), IssuerLimits::default())),

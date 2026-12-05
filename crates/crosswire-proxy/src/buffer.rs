@@ -24,6 +24,7 @@
 //! response with a non-identity `Content-Encoding` when the purpose is a
 //! rule (a hold still buffers it), and a refused budget.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -135,6 +136,11 @@ pub(crate) struct Want<'a> {
     /// The most wire bytes kept: `intercept_hold.min(capture_cap)`.
     pub(crate) limit: u64,
     pub(crate) budget: &'a Arc<Budget>,
+    /// Bumped the moment the budget is reserved, before any body byte is
+    /// read, so a reservation is counted even when the body later spills or
+    /// the read fails (`Counters::rules_buffer_reservations` when a body
+    /// rule may apply).
+    pub(crate) count: Option<&'a AtomicU64>,
 }
 
 /// How `head`'s body would be buffered, or why it is not.
@@ -208,6 +214,9 @@ where
     let Some(reservation) = want.budget.try_reserve(charge) else {
         return Ok(BufferOutcome::NotBuffered(SkipReason::Budget));
     };
+    if let Some(count) = want.count {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
     let cap = usize::try_from(cap).unwrap_or(usize::MAX);
     let got = pump
         .collect(from, parser, capture, cap, framing == Framing::Chunked)
@@ -380,6 +389,7 @@ pub mod test_support {
             purpose,
             limit,
             budget: &budget,
+            count: None,
         };
         let outcome = buffer_body(
             &mut pump,
@@ -445,6 +455,7 @@ mod tests {
             purpose: Purpose::Hold,
             limit: 1000,
             budget: &budget,
+            count: None,
         };
         for (msg, charged) in [
             (&b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"[..], 3),

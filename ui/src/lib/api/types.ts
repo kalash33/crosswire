@@ -22,6 +22,9 @@ export const MIRRORED_SCHEMAS = [
   'RuleTestSource',
   'RulesDocDto',
   'RulesDto',
+  'RulesImportBody',
+  'RulesImportResult',
+  'RulesImportSkip',
   'SendBody',
   'SendOutcomeDto',
   'SessionRequest',
@@ -187,6 +190,30 @@ export interface RulesDocDto {
   rules?: RuleDto[];
   /** Document version; only `1`. */
   version: number;
+}
+
+/** The `POST /rules/import` body. */
+export interface RulesImportBody {
+  /** A rules document (the `GET /rules/export` file), or a Burp user-options JSON (its `proxy.match_replace_rules`). */
+  document: Record<string, unknown>;
+  /** `append` (after the current rules) or `replace` (instead of them). */
+  mode: string;
+}
+
+/** What `POST /rules/import` did; every imported rule arrives disabled. */
+export interface RulesImportResult {
+  /** Rules added to the set. */
+  imported: number;
+  /** Source entries that were not imported, and why. */
+  skipped: RulesImportSkip[];
+}
+
+/** One source entry an import left out. */
+export interface RulesImportSkip {
+  /** The entry's position in the source's rule list. */
+  index: number;
+  /** Why it was left out. */
+  reason: string;
 }
 
 /** The intercept rules, over the wire. */

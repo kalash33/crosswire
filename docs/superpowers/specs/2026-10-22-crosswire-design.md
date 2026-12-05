@@ -368,6 +368,7 @@ FTS5 external content, trigram tokenizer, built asynchronously and capped per bo
 | The user's non-target traffic (banking, SSO in the same profile) | the network; a hostile upstream | upstream TLS verification §11.9; SNI passthrough |
 | The proxy process | hostile servers and clients | `Limits` §11.6; `forbid(unsafe_code)` in sans-IO crates |
 | A project directory or import file | hostile file | defensive mode, zstd limits, bounded and fuzzed sweep/migrations/importers, hashes verified on read |
+| Match-and-replace rules from a hostile project or import file (0.2) — rules rewrite every page the user browses | hostile file; a shared project | imported rules always arrive disabled and the master switch is untouched; colliding ids regenerated; the whole set validated and compiled before it replaces the live one; import body ≤ 1 MiB (`413`); `regex::bytes` only (linear time) with the size limits in §11.6; head replacements may not carry CR/LF and every edited head re-parses or is discarded; rule text rendered as text only (XSS gate); `rules.import`/`rules.export` audited with counts only; the `M&R: N active` status chip; a stored set that does not load starts switched off with `load_error` shown |
 | Team server (v0.4) | a teammate; the network | roles, hashed tokens, filtered events, audit log, egress denylist, CA never on the server |
 | Users and the build | supply chain | §11.7 |
 | Out-of-band callback service (v0.2b) | the service operator | opt-in per project; server configurable |
@@ -419,6 +420,12 @@ The worker process is the sandbox boundary and holds no secrets, only a scoped p
 | DNS timeout / concurrency | 5 s / 64 | `generated` 502 | row |
 | redirect-follow count | 10 | stop, banner | banner |
 | regex compiled size / input cap | 10 MiB / `capture_cap` | reject rule / skip body | typed error |
+| match-and-replace regex (0.2): compiled size per rule / DFA cache per rule / nesting / whole set | 1 MiB / 2 MiB / 64 / 16 MiB | refuse the set (`regex_too_big`, `regex_invalid`) | `422 rules_invalid`, `error.errors` |
+| match-and-replace rule count / pattern / replacement / name / comment (0.2) | 256 / 4 KiB / 64 KiB / 128 B / 1 KiB | refuse the set | `422 rules_invalid` |
+| match-and-replace hits per rule per message / output size (0.2): body / head | 10,000 / max(input, hold limit) + 1 MiB / the head limit (64 KiB) | discard that rule's result on that message; the message goes on with the other rules' edits | `stats.capped` (an edited head over the head limit, or one that does not re-parse: `stats.failed`), per-rule outcome in the rule test |
+| match-and-replace body input (0.2) | `intercept_hold.min(capture_cap)` (4 MiB) | body rules skipped, body streams through unchanged (spill on cap) | `stats.skipped.too_large` |
+| recorded diffs per message (0.2) | 1 MiB | later diffs dropped, a `diffs-truncated` marker kept; the body rules stop copying diff bytes at the same bound while they run | `custom: diffs-truncated` diff |
+| match-and-replace import body (0.2) | 1 MiB | `413` before parsing | status |
 | search result cap / FTS per-body cap (v0.2a) | 10k / 1 MiB | stop with notice | notice |
 | WS per-subscriber event buffer | 10k | `lagged`, resync | event |
 | per-tab send history | 200 | drop oldest | — |

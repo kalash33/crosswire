@@ -492,6 +492,7 @@ impl Relay {
                 purpose: if hold { Purpose::Hold } else { Purpose::Rules },
                 limit: hold_limit,
                 budget: &shared.budget,
+                count: body_rules.then_some(&shared.counters.rules_buffer_reservations),
             };
             // A request is buffered only under a Content-Length within the
             // limit, which never spills, so nothing is written to the sink.
@@ -509,9 +510,6 @@ impl Relay {
                 Ok(BufferOutcome::Complete(body)) => {
                     editable = true;
                     if body.framing != Framing::None {
-                        if body_rules {
-                            self.count_rules_buffer();
-                        }
                         body_done = true;
                         held_body = Some(body);
                     }
@@ -1071,6 +1069,9 @@ impl Relay {
             purpose: if hold { Purpose::Hold } else { Purpose::Rules },
             limit: hold_limit,
             budget: &shared.budget,
+            count: rule_set
+                .is_some()
+                .then_some(&shared.counters.rules_buffer_reservations),
         };
         let skip = |why: crosswire_rules::SkipReason| {
             if let Some(set) = rule_set {
@@ -1131,7 +1132,6 @@ impl Relay {
                 Err(why) => skip(rules::skip_reason(why)),
                 Ok(_) if b.framing == Framing::None => {}
                 Ok(_) => {
-                    self.count_rules_buffer();
                     let out = rules::apply_body(
                         set,
                         b.decoded.clone(),
@@ -1324,14 +1324,6 @@ impl Relay {
             PairVerdict::Empty => ScopeState::Empty,
             PairVerdict::HostMismatch => ScopeState::HostMismatch,
         }
-    }
-
-    /// Counts a body buffered (its budget reserved) for the body rules.
-    fn count_rules_buffer(&self) {
-        self.shared
-            .counters
-            .rules_buffer_reservations
-            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts and records `draft`.
@@ -1762,7 +1754,13 @@ fn reframe_body(
     let head_len = head.bytes().len();
     match body.framing {
         Framing::Chunked => {
-            let reason = out.changes.first()?.reason().clone();
+            // The first rule that hit, never the diff-budget marker.
+            let reason = out
+                .changes
+                .iter()
+                .find(|c| !crosswire_rules::is_diffs_truncated(c.reason()))?
+                .reason()
+                .clone();
             let wire = rechunk_single(&out.body, &body.trailers);
             let diff = whole_diff(body.wire.clone(), wire.clone(), head_len, reason);
             Some((head.clone(), wire, out.body, vec![diff]))

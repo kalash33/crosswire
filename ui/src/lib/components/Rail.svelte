@@ -11,6 +11,7 @@
     '/repeater': 'repeater',
     '/intercept': 'intercept',
     '/scope': 'scope',
+    '/rules': 'rules',
     '/decoder': 'decoder',
     '/settings': 'settings',
   };
@@ -24,7 +25,7 @@
     class="nav-link"
     class:active={router.path === route.path}
     aria-current={router.path === route.path ? 'page' : undefined}
-    data-testid={`nav-${route.label.toLowerCase()}`}
+    data-testid={`nav-${route.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
     title={`${route.label} (${route.path})`}
     onclick={() => router.navigate(route.path)}
   >

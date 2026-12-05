@@ -12,7 +12,7 @@
 // toggles (a `received` event marks it, a `committed` event clears it).
 
 import { apiGet, type QueryParams } from '../api/client';
-import { patchExchange } from '../api/exchanges';
+import { patchExchange, type DiffDto } from '../api/exchanges';
 import type { PatchBody } from '../api/types';
 import { addTag } from '../tags';
 import { tagSavePending, tagSavesSettled } from './tag-saves';
@@ -510,6 +510,8 @@ export interface MessageDto {
   head: HeadDto;
   diagnostics?: DiagnosticDto[];
   body: BodyDto;
+  /** Recorded edits; absent on records written before diffs existed. */
+  diffs?: DiffDto[];
   /** Connection facts (crosswire_model::ConnectionInfo); absent on old records. */
   connection?: ConnectionDto;
 }

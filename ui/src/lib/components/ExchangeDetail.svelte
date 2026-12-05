@@ -12,6 +12,8 @@
   import TagsNotesEditor from './TagsNotesEditor.svelte';
   import HeadersTable from './HeadersTable.svelte';
   import DiagnosticsList from './DiagnosticsList.svelte';
+  import EditsList from './EditsList.svelte';
+  import { reasonInfo } from './edits';
   import MessageViewer from '../viewer/MessageViewer.svelte';
   import Badge from '../ui/Badge.svelte';
   import Button from '../ui/Button.svelte';
@@ -31,6 +33,7 @@
   import { apiGet, apiGetBytes } from '../api/client';
   import { previewToken, previewSrc } from '../api/preview';
   import { ApiError } from '../api/errors';
+  import { ruleNames } from '../api/exchanges';
   import type { ExchangeDto, HeadDto, MessageDto, Row } from '../stores/history.svelte';
 
   // The selected exchange id (the parent re-creates this component per id) and
@@ -60,6 +63,27 @@
   const wide = $derived(paneWidth >= SIDE_BY_SIDE_PX);
 
   onMount(() => copyStatus.clear());
+
+  // The collapsible Edits section: request and response diffs. Rule names are
+  // fetched once, only when a recorded edit names a rule; a failed fetch just
+  // leaves those ids showing as "deleted rule".
+  const reqDiffs = $derived(exchange?.request?.diffs ?? []);
+  const respDiffs = $derived(exchange?.response?.diffs ?? []);
+  const editCount = $derived(
+    [...reqDiffs, ...respDiffs].filter((d) => !reasonInfo(d.reason).truncated).length,
+  );
+  const namesRule = $derived([...reqDiffs, ...respDiffs].some((d) => reasonInfo(d.reason).rule !== null));
+  let names = $state<Record<string, string>>({});
+  $effect(() => {
+    if (!namesRule) return;
+    const current = id;
+    void ruleNames().then(
+      (n) => {
+        if (id === current) names = n;
+      },
+      () => {},
+    );
+  });
 
   // The PATCH answers with an empty body, so merge the values that were sent.
   // A save that lands after a row switch still updates ITS row, never the
@@ -384,6 +408,20 @@
       />
     </header>
 
+    {#if reqDiffs.length > 0 || respDiffs.length > 0}
+      <details class="edits" data-testid="edits-section">
+        <summary data-testid="edits-summary">Edits ({editCount})</summary>
+        {#if reqDiffs.length > 0}
+          <p class="note">Request</p>
+          <EditsList side="req" diffs={reqDiffs} {names} />
+        {/if}
+        {#if respDiffs.length > 0}
+          <p class="note">Response</p>
+          <EditsList side="resp" diffs={respDiffs} {names} />
+        {/if}
+      </details>
+    {/if}
+
     <div class="sides">
       {#if wide}
         <Splitter direction="row" storageKey="history-messages" min={[300, 300]} label="Resize request and response">
@@ -493,6 +531,19 @@
     margin-left: auto;
     font-size: var(--fs-xs);
     color: var(--fg-faint);
+  }
+  .edits {
+    flex: 0 1 auto;
+    max-height: 40%;
+    overflow-y: auto;
+    padding: var(--s-1) var(--s-3);
+    border-bottom: 1px solid var(--border);
+  }
+  .edits summary {
+    cursor: pointer;
+    font-size: var(--fs-sm);
+    font-weight: 600;
+    color: var(--fg);
   }
   /* Basis 0: the messages take only the space the header leaves. With an auto
      basis a tall Pretty view (content-sized) made the header shrink too and

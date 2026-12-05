@@ -260,3 +260,37 @@ test('mouse-free: drop a held item via the Ctrl+D chord', async ({ page }) => {
   await expect.poll(() => h.drops.length).toBe(1);
   expect(h.drops[0]).toBe(HELD_ID);
 });
+
+test('mouse-free: Match & replace rules pass via chords and focus only', async ({ page }) => {
+  await mockApi(page);
+  const puts: { rules: { name: string; enabled: boolean }[] }[] = [];
+  let doc = { format: 'crosswire.match-replace', version: 1, enabled: true, rules: [] as unknown[], stats: {} };
+  await page.route(/\/api\/v1\/rules$/, (r) => {
+    if (r.request().method() === 'PUT') {
+      const b = r.request().postDataJSON() as { rules: { name: string; enabled: boolean }[] };
+      puts.push(b);
+      doc = { ...doc, rules: b.rules };
+      return r.fulfill({ status: 200, body: '' });
+    }
+    return r.fulfill({ status: 200, json: doc });
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('app-shell')).toBeVisible();
+  await navByKeyboard(page, 'nav-match-replace');
+  await expect(page.getByTestId('rules-view')).toBeVisible();
+  await expect(page.getByTestId('rules-empty')).toBeVisible();
+
+  // New rule (Alt+N) puts the cursor in the name field.
+  await page.keyboard.press('Alt+n');
+  await expect(page.getByTestId('rule-name')).toBeFocused();
+  await page.keyboard.type('kbd only');
+  // Enable it (Alt+E works from inside a field), then save with Enter on the button.
+  await page.keyboard.press('Alt+e');
+  await expect(page.getByTestId('rule-enabled')).toBeChecked();
+  await page.getByTestId('rules-save').focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => puts.length).toBe(1);
+  expect(puts[0].rules[0]).toMatchObject({ name: 'kbd only', enabled: true });
+  await expect(page.getByTestId('status-rules')).toContainText('M&R: 1 active');
+});

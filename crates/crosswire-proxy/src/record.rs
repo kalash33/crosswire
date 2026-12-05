@@ -325,16 +325,23 @@ impl Out {
 }
 
 /// The most `before` + `after` bytes one message's diffs keep (D8): diffs
-/// are stored inline in the exchange row, not in packs.
-const DIFF_CAP: usize = 1024 * 1024;
+/// are stored inline in the exchange row, not in packs. The rules' body
+/// stage copies no more than this into its changes either.
+const DIFF_CAP: usize = crosswire_rules::RuleLimits::MAX_DIFF_BYTES;
 
 /// `diffs` up to [`DIFF_CAP`] bytes: from the first diff that would pass it,
 /// the rest is replaced by one `custom: "diffs-truncated"` change with empty
 /// bytes, so a reader knows the client-side bytes are not fully
-/// recoverable.
+/// recoverable. A marker the body stage left where its own diff budget ran
+/// out cuts the list the same way (the changes after it carry no bytes);
+/// since that budget is this cap, the result is the one the full copies
+/// would have given.
 fn cap_diffs(mut diffs: Vec<Diff>) -> Vec<Diff> {
     let mut total = 0usize;
     let over = diffs.iter().position(|d| {
+        if crosswire_rules::is_diffs_truncated(d.reason()) {
+            return true;
+        }
         total = total.saturating_add(d.before().len() + d.after().len());
         total > DIFF_CAP
     });
@@ -345,7 +352,7 @@ fn cap_diffs(mut diffs: Vec<Diff>) -> Vec<Diff> {
             Span::new(0, 0),
             Bytes::new(),
             Bytes::new(),
-            ChangeReason::Custom("diffs-truncated".into()),
+            ChangeReason::Custom(crosswire_rules::DIFFS_TRUNCATED.into()),
         ));
     }
     diffs
@@ -594,5 +601,27 @@ mod tests {
             &ChangeReason::Custom("diffs-truncated".into())
         );
         assert!(kept[1].before().is_empty() && kept[1].after().is_empty());
+    }
+
+    #[test]
+    fn a_marker_from_the_rules_ends_the_kept_diffs() {
+        // The body stage stops copying diff bytes at its budget and leaves
+        // a marker, followed by byte-less changes; what is recorded is the
+        // same as if the bytes had been copied and cut here.
+        let marker = Diff::new(
+            ChangeOp::Replace,
+            Span::new(7, 7),
+            Bytes::new(),
+            Bytes::new(),
+            ChangeReason::Custom("diffs-truncated".into()),
+        );
+        let kept = cap_diffs(vec![diff(10), marker, diff(0), diff(5)]);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[0].before().len(), 10);
+        assert_eq!(
+            kept[1].reason(),
+            &ChangeReason::Custom("diffs-truncated".into())
+        );
+        assert_eq!(kept[1].span(), Span::new(0, 0), "the canonical marker");
     }
 }

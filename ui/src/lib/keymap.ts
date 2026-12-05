@@ -15,7 +15,7 @@
 // target, then the route's scope, then `global`.
 
 /** Keymap scopes in display order (Settings and the `?` sheet group by these). */
-export const SCOPES = ['global', 'history', 'repeater', 'intercept', 'viewer'] as const;
+export const SCOPES = ['global', 'history', 'repeater', 'intercept', 'rules', 'viewer'] as const;
 export type Scope = (typeof SCOPES)[number];
 
 export const SCOPE_LABELS: Readonly<Record<Scope, string>> = {
@@ -23,6 +23,7 @@ export const SCOPE_LABELS: Readonly<Record<Scope, string>> = {
   history: 'History',
   repeater: 'Repeater',
   intercept: 'Intercept',
+  rules: 'Match & replace',
   viewer: 'Message viewer',
 };
 
@@ -38,6 +39,7 @@ export const PARENTS: Readonly<Record<Scope, readonly Scope[]>> = {
   history: ['global'],
   repeater: ['global'],
   intercept: ['global'],
+  rules: ['global'],
   viewer: ['history', 'repeater', 'global'],
 };
 
@@ -61,6 +63,11 @@ export const ACTIONS = [
   'focus-search',
   'find',
   'intercept-response',
+  'rule-new',
+  'rule-toggle',
+  'rule-move-up',
+  'rule-move-down',
+  'rule-test',
 ] as const;
 
 export type Action = (typeof ACTIONS)[number];
@@ -86,6 +93,11 @@ export const ACTION_SCOPES: Readonly<Record<Action, Scope>> = {
   forward: 'intercept',
   drop: 'intercept',
   'intercept-response': 'intercept',
+  'rule-new': 'rules',
+  'rule-toggle': 'rules',
+  'rule-move-up': 'rules',
+  'rule-move-down': 'rules',
+  'rule-test': 'rules',
   find: 'viewer',
 };
 
@@ -94,7 +106,16 @@ export const ACTION_SCOPES: Readonly<Record<Action, Scope>> = {
  * on one of their defaults was legal when it was saved, so load keeps both and
  * innermost-scope-wins resolves the key (see `shadows`).
  */
-const POST_U2_ACTIONS: ReadonlySet<Action> = new Set<Action>(['focus-search', 'find', 'intercept-response']);
+const POST_U2_ACTIONS: ReadonlySet<Action> = new Set<Action>([
+  'focus-search',
+  'find',
+  'intercept-response',
+  'rule-new',
+  'rule-toggle',
+  'rule-move-up',
+  'rule-move-down',
+  'rule-test',
+]);
 
 // Burp Suite defaults where Burp binds the action:
 //   send-to-repeater Ctrl+R, forward Ctrl+F, drop Ctrl+D, send Ctrl+Space
@@ -126,6 +147,13 @@ export const DEFAULT_BINDINGS: Readonly<Record<Action, string>> = {
   // Toggles "Intercept response" on the focused held request. Ctrl+R is the
   // global send-to-repeater, so this one takes Alt.
   'intercept-response': 'alt+r',
+  // Match & replace. Ctrl+N is browser-reserved, so New takes Alt; the others
+  // work inside the editor's fields (Alt/Ctrl chords are not text).
+  'rule-new': 'alt+n',
+  'rule-toggle': 'alt+e',
+  'rule-move-up': 'alt+arrowup',
+  'rule-move-down': 'alt+arrowdown',
+  'rule-test': 'ctrl+enter',
 };
 
 /** Human labels for the cheat sheet and Settings (one per action). */
@@ -144,6 +172,11 @@ export const ACTION_LABELS: Readonly<Record<Action, string>> = {
   'focus-search': 'Focus the History search',
   find: 'Find in the message',
   'intercept-response': 'Also hold the response to the held request (Intercept)',
+  'rule-new': 'New rule (Match & replace)',
+  'rule-toggle': 'Enable or disable the selected rule (Match & replace)',
+  'rule-move-up': 'Move the selected rule up (Match & replace)',
+  'rule-move-down': 'Move the selected rule down (Match & replace)',
+  'rule-test': 'Run the rule test (Match & replace)',
 };
 
 /** One row of the shortcut table; `chord` is null when the action is unbound. */
@@ -171,6 +204,8 @@ export function routeScopeFor(path: string): Scope | null {
       return 'repeater';
     case '/intercept':
       return 'intercept';
+    case '/rules':
+      return 'rules';
     default:
       return null;
   }

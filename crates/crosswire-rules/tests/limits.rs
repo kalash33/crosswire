@@ -126,6 +126,108 @@ fn default_bounds_hold() {
     assert_eq!(lim.body_growth, MIB);
 }
 
+/// `before` plus `after` bytes held by a stage's changes.
+fn diff_bytes(changes: &[crosswire_core::Change]) -> usize {
+    changes
+        .iter()
+        .map(|c| c.before().len() + c.after().len())
+        .sum()
+}
+
+#[test]
+fn body_diff_copies_charged_to_the_diff_budget() {
+    // 1,000 hits of 2 bytes each is 2,000 diff bytes; the budget is 100.
+    let limits = RuleLimits {
+        max_diff_bytes: 100,
+        ..RuleLimits::default()
+    };
+    let c = set_with(
+        vec![
+            lit(1, Target::ResponseBody, "a", "b"),
+            lit(2, Target::ResponseBody, "b", "c"),
+        ],
+        &limits,
+    );
+    let input = Bytes::from(vec![b'a'; 1000]);
+    let out = c.apply_body(&input, Side::Response, ScopeState::In, 4 * MIB);
+    // The rules still run in full: the output does not depend on the budget.
+    assert_eq!(out.per_rule[0].outcome, RuleOutcome::Applied { hits: 1000 });
+    assert_eq!(out.per_rule[1].outcome, RuleOutcome::Applied { hits: 1000 });
+    assert_eq!(&out.body[..], &[b'c'; 1000][..]);
+    // 50 changes carry their bytes, then one marker, then the rest carry
+    // positions only (the rule test lists them; the recorder drops them).
+    assert!(diff_bytes(&out.changes) <= 100);
+    let markers: Vec<usize> = out
+        .changes
+        .iter()
+        .enumerate()
+        .filter(|(_, ch)| crosswire_rules::is_diffs_truncated(ch.reason()))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(markers, vec![50], "one marker, where the budget ran out");
+    assert_eq!(out.changes.len(), 2000 + 1);
+    assert!(out.changes[..50]
+        .iter()
+        .all(|ch| ch.before().as_ref() == b"a" && ch.after().as_ref() == b"b"));
+    assert!(out.changes[51..]
+        .iter()
+        .all(|ch| ch.before().is_empty() && ch.after().is_empty()));
+    // Replay is refused past a marker: the bytes are not all there.
+    assert_eq!(crosswire_rules::replay_forward(&input, &out.changes), None);
+}
+
+#[test]
+fn whole_body_rules_copy_nothing_past_the_default_budget() {
+    // 256 rules each matching a whole 4 MiB body would copy ~2 GiB of
+    // diffs; with the default 1 MiB budget the first copy is refused.
+    let rules = (1..=8)
+        .map(|n| re(n, Target::ResponseBody, "(?s).+", "x$0"))
+        .collect();
+    let c = set(rules);
+    let input = Bytes::from(vec![b'a'; 4 * MIB]);
+    let out = c.apply_body(&input, Side::Response, ScopeState::In, 4 * MIB);
+    assert!(out
+        .per_rule
+        .iter()
+        .all(|r| r.outcome == RuleOutcome::Applied { hits: 1 }));
+    assert_eq!(out.body.len(), 4 * MIB + 8);
+    assert_eq!(diff_bytes(&out.changes), 0);
+    assert!(crosswire_rules::is_diffs_truncated(out.changes[0].reason()));
+    assert_eq!(out.changes.len(), 8 + 1);
+    assert_eq!(RuleLimits::default().max_diff_bytes, MIB);
+}
+
+#[test]
+fn change_list_bounded_past_the_diff_budget() {
+    // 4 rules x 10,000 hits after a budget of 10 bytes: the change list
+    // keeps the copied changes, one marker and at most
+    // MAX_POSITION_ONLY_CHANGES more, not 40,000 records.
+    let limits = RuleLimits {
+        max_diff_bytes: 10,
+        ..RuleLimits::default()
+    };
+    let c = set_with(
+        vec![
+            lit(1, Target::ResponseBody, "a", "b"),
+            lit(2, Target::ResponseBody, "b", "c"),
+            lit(3, Target::ResponseBody, "c", "d"),
+            lit(4, Target::ResponseBody, "d", "e"),
+        ],
+        &limits,
+    );
+    let input = Bytes::from(vec![b'a'; 10_000]);
+    let out = c.apply_body(&input, Side::Response, ScopeState::In, 4 * MIB);
+    assert!(out
+        .per_rule
+        .iter()
+        .all(|r| r.outcome == RuleOutcome::Applied { hits: 10_000 }));
+    assert_eq!(&out.body[..], &[b'e'; 10_000][..]);
+    assert_eq!(
+        out.changes.len(),
+        5 + 1 + crosswire_rules::MAX_POSITION_ONLY_CHANGES
+    );
+}
+
 /// The best of three runs of one body pass.
 fn time_pass(c: &crosswire_rules::Compiled, body: &Bytes) -> Duration {
     (0..3)
@@ -152,8 +254,11 @@ fn pathological_patterns_are_linear() {
         // exponential here).
         assert!(t4 < Duration::from_secs(20), "{pattern}: {t4:?} on 4 MiB");
         let ratio = t4.as_secs_f64() / t1.as_secs_f64().max(1e-6);
+        // Linear is 4.0. macOS CI measured 5.2 and 5.9 because a 4 MiB body
+        // falls out of the CPU cache; quadratic would be about 16, so 8.0
+        // still catches any super-linear pass.
         assert!(
-            ratio <= 5.0 || t4 < Duration::from_millis(5),
+            ratio <= 8.0 || t4 < Duration::from_millis(5),
             "{pattern}: 4 MiB {t4:?} vs 1 MiB {t1:?} (ratio {ratio:.2})"
         );
     }

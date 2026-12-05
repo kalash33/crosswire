@@ -9,6 +9,8 @@
 //! - the persisted v1 document ([`parse_document`], [`document_to_string`]),
 //!   which is both the project's `match_replace` setting and the
 //!   import/export file;
+//! - the Burp Suite import ([`from_burp`], [`is_burp_options`]), which maps
+//!   a Burp options file's `proxy.match_replace_rules` onto native rules;
 //! - the replacement [`Template`] (`$$`, `$N`, `${N}`; `${ident}` is reserved
 //!   for variables, D6);
 //! - validation ([`validate`], [`RuleLimits`], [`ErrorCode`]) and compilation
@@ -26,6 +28,7 @@
 //! for the enabled rules together (D11).
 
 mod apply;
+mod burp;
 mod compile;
 mod document;
 mod fixup;
@@ -35,9 +38,10 @@ mod template;
 mod validate;
 
 pub use apply::{
-    body_rules_apply, offset_changes, replay_forward, undo_reverse, BodyOut, RuleOutcome,
-    RuleReport, StageOut,
+    body_rules_apply, is_diffs_truncated, offset_changes, replay_forward, undo_reverse, BodyOut,
+    RuleOutcome, RuleReport, StageOut, DIFFS_TRUNCATED, MAX_POSITION_ONLY_CHANGES,
 };
+pub use burp::{from_burp, is_burp_options, BurpImport, BurpSkip};
 pub use compile::{
     Compiled, CompiledRule, RuleStats, SkipReason, SkippedCounts, StatsSnapshot, TargetMask,
 };

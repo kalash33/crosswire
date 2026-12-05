@@ -1,6 +1,6 @@
 //! Match-and-replace rule routes: read the rule set with its counters,
-//! replace it, flip the master switch (spec §5.1), and preview a set on one
-//! message (`POST /rules/test`, spec §5.2).
+//! replace it, flip the master switch, import and export it (spec §5.1), and
+//! preview a set on one message (`POST /rules/test`, spec §5.2).
 //!
 //! A new set is parsed, validated and compiled **before** anything changes,
 //! then swapped into the proxy's live [`RulesHandle`], recorded as the
@@ -12,25 +12,28 @@
 //! pattern) are returned to the caller only: they are never logged, and the
 //! audit rows carry the rule count alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Instant;
 
 use axum::extract::State;
+use axum::response::IntoResponse;
 use axum::Extension;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use crosswire_model::{Body, Head, ScopeState, StartLineSpans};
 use crosswire_proxy::{ProxyLimits, RulesHandle};
 use crosswire_rules::{
-    document_to_string, parse_document, AppliesTo, Compiled, DocumentError, PreviewInput,
-    RuleError, RuleLimits, RuleOutcome, RuleSet, Side, SkipReason, StatsSnapshot, DOCUMENT_FORMAT,
-    DOCUMENT_VERSION,
+    document_to_string, from_burp, parse_document, AppliesTo, Compiled, DocumentError,
+    PreviewInput, RuleError, RuleLimits, RuleOutcome, RuleSet, Side, SkipReason, StatsSnapshot,
+    DOCUMENT_FORMAT, DOCUMENT_VERSION,
 };
 use crosswire_store::{BodySide, Store};
-use http::StatusCode;
+use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use http::{HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, Semaphore};
+use ulid::Ulid;
 use utoipa::ToSchema;
 
 use crate::app::AppState;
@@ -61,6 +64,9 @@ pub struct RulesState {
     /// Bounds the rule-test previews running at once (each may compile up
     /// to 256 regexes and hold several copies of a 4 MiB message).
     previews: Semaphore,
+    /// The proxy's limits (`serve`'s `--capture-cap` included): a preview
+    /// runs under the relay's hold limit and parse limits, not defaults.
+    limits: ProxyLimits,
     version: watch::Sender<u64>,
 }
 
@@ -83,8 +89,18 @@ impl RulesState {
             current: RwLock::new(Current { doc, load_error }),
             writer: Mutex::new(()),
             previews: Semaphore::new(TEST_CONCURRENCY),
+            limits: ProxyLimits::default(),
             version: watch::channel(0).0,
         }
+    }
+
+    /// Sets the proxy limits the rule-test preview runs under (by default
+    /// [`ProxyLimits::default`]). `serve` passes the proxy's own, so a
+    /// `--capture-cap` below the hold limit is the preview's limit too.
+    #[must_use]
+    pub fn with_proxy_limits(mut self, limits: ProxyLimits) -> RulesState {
+        self.limits = limits;
+        self
     }
 
     /// Builds the state from the stored `match_replace` setting value, as
@@ -369,7 +385,8 @@ pub async fn put_rules(
     let rules = &state.rules;
     let _writer = rules.writer.lock().await;
     let compiled = compile(&set).await?;
-    commit(&state, &ctx, set, compiled, "rules.set");
+    let detail = format!("ok ({} rules)", set.rules.len());
+    commit(&state, &ctx, set, compiled, "rules.set", &detail);
     Ok(StatusCode::OK)
 }
 
@@ -401,7 +418,12 @@ pub async fn put_rules_enabled(
     }
     set.enabled = body.enabled;
     let compiled = compile(&set).await?;
-    commit(&state, &ctx, set, compiled, "rules.enabled");
+    let detail = format!(
+        "{} ({} rules)",
+        if set.enabled { "enabled" } else { "disabled" },
+        set.rules.len()
+    );
+    commit(&state, &ctx, set, compiled, "rules.enabled", &detail);
     Ok(StatusCode::OK)
 }
 
@@ -432,21 +454,19 @@ async fn compile(set: &RuleSet) -> ApiResult<Compiled> {
 }
 
 /// Swaps, audits and persists an accepted set. The caller holds `writer`.
-fn commit(state: &AppState, ctx: &AuthCtx, set: RuleSet, compiled: Compiled, action: &str) {
-    let count = set.rules.len();
-    let enabled = set.enabled;
+/// `detail` is the audit result: counts and the switch only, never a rule's
+/// text.
+fn commit(
+    state: &AppState,
+    ctx: &AuthCtx,
+    set: RuleSet,
+    compiled: Compiled,
+    action: &str,
+    detail: &str,
+) {
     let serialized = document_to_string(&set);
     state.rules.swap(set, compiled);
-    // Audit detail is the rule count (and the switch): never a rule's text.
-    let result = if action == "rules.enabled" {
-        format!(
-            "{} ({count} rules)",
-            if enabled { "enabled" } else { "disabled" }
-        )
-    } else {
-        format!("ok ({count} rules)")
-    };
-    let _ = state.store.audit(&ctx.actor, action, "", &result);
+    let _ = state.store.audit(&ctx.actor, action, "", detail);
     // Persist so a restart loads the same set (the server's `load_rules`
     // reads this setting at open).
     let persisted = state
@@ -501,6 +521,194 @@ fn document_error(e: DocumentError) -> ApiError {
         "code": "document_invalid",
         "message": e.to_string(),
     }]))
+}
+
+// -- POST /rules/import, GET /rules/export (spec §5.1, D4) --------------------
+
+/// The request-body limit of `POST /rules/import` (1 MiB); a larger body is
+/// `413` before any of it is parsed.
+pub const IMPORT_BODY_LIMIT: usize = 1 << 20;
+
+/// The `POST /rules/import` body.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RulesImportBody {
+    /// A rules document (the `GET /rules/export` file), or a Burp Suite
+    /// user- or project-options JSON file, whose
+    /// `proxy.match_replace_rules` are mapped onto native rules (detected by
+    /// that shape).
+    #[schema(value_type = Object)]
+    pub document: serde_json::Value,
+    /// `append` (after the current rules) or `replace` (instead of them).
+    pub mode: String,
+}
+
+/// What an import did.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RulesImportResult {
+    /// Rules added to the set (all disabled).
+    pub imported: usize,
+    /// Entries of the source that were not imported, and why.
+    pub skipped: Vec<RulesImportSkip>,
+}
+
+/// One source entry an import left out.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RulesImportSkip {
+    /// The entry's position in the source's rule list.
+    pub index: usize,
+    /// Why it was left out.
+    pub reason: String,
+}
+
+/// The rules an import adds, before they meet the live set.
+struct Incoming {
+    rules: Vec<crosswire_rules::Rule>,
+    skipped: Vec<RulesImportSkip>,
+}
+
+/// Reads an import's `document`: a Burp options file when it has that
+/// shape, else a native rules document. Burp entries that cannot be mapped
+/// are reported as skipped; a native document is all or nothing.
+fn parse_import(document: &serde_json::Value) -> ApiResult<Incoming> {
+    if let Some(burp) = from_burp(document, Ulid::generate, &RuleLimits::default()) {
+        return Ok(Incoming {
+            rules: burp.rules,
+            skipped: burp
+                .skipped
+                .into_iter()
+                .map(|s| RulesImportSkip {
+                    index: s.index,
+                    reason: s.reason,
+                })
+                .collect(),
+        });
+    }
+    let bytes = serde_json::to_vec(document)
+        .map_err(|e| ApiError::internal(format!("re-encoding the body: {e}")))?;
+    let set = parse_document(&bytes).map_err(document_error)?;
+    Ok(Incoming {
+        rules: set.rules,
+        skipped: Vec::new(),
+    })
+}
+
+/// Imports rules into the set, from a rules document or from a Burp Suite
+/// options file (its `proxy.match_replace_rules`; entries that cannot be
+/// mapped are listed in `skipped`). Every imported rule arrives **disabled** and
+/// the master switch is left as it is, so nothing an import brings runs
+/// until the operator turns it on. An imported id that the kept rules or an
+/// earlier imported rule already use is replaced by a fresh ULID. The
+/// resulting set is validated and compiled before anything changes: a rule
+/// that does not validate refuses the whole import (`422 rules_invalid`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/rules/import",
+    request_body = RulesImportBody,
+    responses(
+        (status = 200, description = "The rules were imported, disabled", body = RulesImportResult),
+        (status = 400, description = "`bad_mode`: mode is not `append` or `replace`"),
+        (status = 409, description = "`rules_load_error`: the stored rules did not load; only `replace` may overwrite them"),
+        (status = 413, description = "The body is over 1 MiB"),
+        (status = 422, description = "`rules_invalid`: the document is not a rules document, or the resulting set does not validate; `error.errors` lists `{rule_id?, field, code, message}`")
+    )
+)]
+pub async fn import_rules(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+    Json(body): Json<RulesImportBody>,
+) -> ApiResult<Json<RulesImportResult>> {
+    ctx.scopes.require(Cap::Admin)?;
+    let replace = match body.mode.as_str() {
+        "append" => false,
+        "replace" => true,
+        _ => {
+            return Err(ApiError::bad_request(
+                "bad_mode",
+                "mode must be append or replace",
+            ))
+        }
+    };
+    let incoming = parse_import(&body.document)?;
+    let rules = &state.rules;
+    let _writer = rules.writer.lock().await;
+    let (current, load_error) = rules.snapshot();
+    if load_error.is_some() && !replace {
+        return Err(ApiError::conflict(
+            "rules_load_error",
+            "the stored rules did not load; import with mode replace, or replace them with PUT /api/v1/rules first",
+        ));
+    }
+    let mut set = if replace {
+        RuleSet {
+            enabled: current.enabled,
+            rules: Vec::new(),
+        }
+    } else {
+        current
+    };
+    let imported = incoming.rules.len();
+    let mut used: HashSet<Ulid> = set.rules.iter().map(|r| r.id).collect();
+    for mut rule in incoming.rules {
+        rule.enabled = false;
+        while !used.insert(rule.id) {
+            rule.id = Ulid::generate();
+        }
+        set.rules.push(rule);
+    }
+    let compiled = compile(&set).await?;
+    let detail = format!(
+        "{} {imported} imported, {} skipped ({} rules)",
+        if replace { "replace:" } else { "append:" },
+        incoming.skipped.len(),
+        set.rules.len()
+    );
+    commit(&state, &ctx, set, compiled, "rules.import", &detail);
+    Ok(Json(RulesImportResult {
+        imported,
+        skipped: incoming.skipped,
+    }))
+}
+
+/// Downloads the rule set as a rules document (the file `POST /rules/import`
+/// reads), as an attachment named `crosswire-rules.json`. The export is the
+/// operator's own rules, unredacted; it is audited with the rule count.
+#[utoipa::path(
+    get,
+    path = "/api/v1/rules/export",
+    responses(
+        (status = 200, description = "The rules document, `Content-Disposition: attachment; filename=\"crosswire-rules.json\"`", content_type = "application/json"),
+        (status = 409, description = "`rules_load_error`: the stored rules did not load, so there is nothing faithful to export")
+    )
+)]
+pub async fn export_rules(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+) -> ApiResult<impl IntoResponse> {
+    ctx.scopes.require(Cap::Read)?;
+    let (doc, load_error) = {
+        let _writer = state.rules.writer.lock().await;
+        state.rules.snapshot()
+    };
+    if load_error.is_some() {
+        return Err(ApiError::conflict(
+            "rules_load_error",
+            "the stored rules did not load; there is nothing to export",
+        ));
+    }
+    let body = document_to_string(&doc);
+    let _ = state.store.audit(
+        &ctx.actor,
+        "rules.export",
+        "",
+        &format!("ok ({} rules)", doc.rules.len()),
+    );
+    let mut headers = http::HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"crosswire-rules.json\""),
+    );
+    Ok((StatusCode::OK, headers, body))
 }
 
 // -- POST /rules/test (spec §5.2, D17) ---------------------------------------
@@ -574,7 +782,7 @@ pub struct RuleTestResult {
     /// The message after every stage and fix-up (head and body as framed),
     /// base64.
     pub output: String,
-    /// The changes, in application order, as the history records them.
+    /// The changes, in application order: positions of every change (history keeps their bytes up to 1 MiB per message, then a diffs-truncated marker).
     pub changes: Vec<ChangeDto>,
     /// What each rule that ran did, head rules first.
     pub per_rule: Vec<RuleTestReport>,
@@ -650,7 +858,8 @@ pub async fn test_rules(
         .acquire()
         .await
         .map_err(|e| ApiError::internal(format!("waiting to run the preview: {e}")))?;
-    tokio::task::spawn_blocking(move || run_test(&store, set, source, scope))
+    let limits = state.rules.limits.clone();
+    tokio::task::spawn_blocking(move || run_test(&store, &limits, set, source, scope))
         .await
         .map_err(|e| ApiError::internal(format!("running the preview: {e}")))?
         .map(Json)
@@ -718,13 +927,13 @@ fn parse_side(s: &str) -> ApiResult<Side> {
 /// The blocking part of a preview: load the input, compile, apply.
 fn run_test(
     store: &Store,
+    limits: &ProxyLimits,
     set: RuleSet,
     source: RuleTestSource,
     scope: Option<ScopeState>,
 ) -> ApiResult<RuleTestResult> {
     let input = load_input(store, source, scope)?;
     let compiled = set.compile(&RuleLimits::default()).map_err(rules_invalid)?;
-    let limits = ProxyLimits::default();
     let hold_limit = usize::try_from(limits.intercept_hold.min(limits.capture_cap))
         .unwrap_or(usize::MAX)
         .min(TEST_INPUT_MAX);
@@ -743,15 +952,22 @@ fn run_test(
         )
         .map_err(|e| ApiError::unprocessable("bad_message", e.to_string()))?;
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    // The diff-budget marker says where recorded bytes would stop; the
+    // preview lists positions only, so it is not a change to show.
+    let mut listed = preview
+        .changes
+        .iter()
+        .filter(|c| !crosswire_rules::is_diffs_truncated(c.reason()));
+    let changes: Vec<ChangeDto> = listed
+        .by_ref()
+        .take(TEST_MAX_CHANGES)
+        .map(ChangeDto::from)
+        .collect();
+    let changes_truncated = listed.next().is_some();
     Ok(RuleTestResult {
         output: B64.encode(&preview.output),
-        changes: preview
-            .changes
-            .iter()
-            .take(TEST_MAX_CHANGES)
-            .map(ChangeDto::from)
-            .collect(),
-        changes_truncated: preview.changes.len() > TEST_MAX_CHANGES,
+        changes,
+        changes_truncated,
         per_rule: preview
             .per_rule
             .iter()

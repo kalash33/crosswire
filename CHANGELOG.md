@@ -25,19 +25,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `content_encoding`, `tls` and `port`, and takes `intercept_response` on
   forward. The new rule fields (`skip_mime_types`, `hold_responses`,
   `response_on_timeout`) are optional, so existing clients keep working.
-- Match and replace (API only for now; the UI view follows). Ordered rules
-  rewrite the request or response start line, single header lines or the whole
-  body, with a literal or a regex and a `$1`-style replacement. Rules apply to
-  in-scope traffic by default, run once each in list order, and every change
-  is recorded on the exchange with the rule that made it. After a body change
-  the `Content-Length` is fixed and a chunked body is sent as one chunk. A
-  rule that changes the framing headers closes the connection after the
-  exchange. Compressed, streaming and over-4 MiB bodies are left alone and
-  counted. The rules and their master switch are saved with the project;
-  saving and switching them is audited.
-- `POST /api/v1/rules/test` previews a draft or the saved rules on a recorded
-  exchange or on pasted bytes, and returns the result, the changes and what
-  each rule did, without sending or recording anything.
+- Match and replace. Ordered rules rewrite the request or response start
+  line, single header lines or the whole body, with a literal or a regex and a
+  `$1`-style replacement. Rules apply to in-scope traffic by default, run once
+  each in list order, and every change is recorded on the exchange with the
+  rule that made it. After a body change the `Content-Length` is fixed and a
+  chunked body is sent as one chunk. A rule that changes the framing headers
+  closes the connection after the exchange. Compressed, streaming and
+  over-4 MiB bodies are left alone and counted. The rules and their master
+  switch are saved with the project; saving and switching them is audited.
+- The **Match & replace** view: a rule list with per-rule hit and skip counts,
+  an editor that shows validation errors next to the field, the master switch,
+  reordering, and a disabled **Strip Accept-Encoding (in scope)** preset so
+  body rules see uncompressed responses. Keys: Alt+N (new rule), Alt+E
+  (switch the selected rule), Alt+Up and Alt+Down (move it), Ctrl+Enter (run
+  the test). The status bar shows `M&R: N active` while rules are live.
+- A rule test pane runs the unsaved rules on a recorded exchange or on pasted
+  bytes and shows the output, each change and what every rule did, without
+  sending or recording anything (`POST /api/v1/rules/test` in the API).
+- History shows an **Edits** section under an exchange: every change made by
+  a rule or an intercept edit, on either side, with the rule's name, the
+  position and the bytes before and after.
+- Rules can be exported as JSON (`GET /api/v1/rules/export`) and imported from
+  that file or from a Burp Suite options file's match-and-replace rules
+  (`POST /api/v1/rules/import`, append or replace). Imported rules always
+  arrive disabled; Burp rules that cannot be mapped are listed with the
+  reason. Imports and exports are audited with counts only.
 
 ### Changed
 

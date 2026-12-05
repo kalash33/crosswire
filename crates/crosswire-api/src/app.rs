@@ -219,6 +219,13 @@ pub(crate) fn api_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(intercept::forward_all))
         .routes(routes!(rules::get_rules, rules::put_rules))
         .routes(routes!(rules::put_rules_enabled))
+        .routes(routes!(rules::export_rules))
+        // An import is a rules document; 1 MiB is ample and bounds the parse.
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(rules::import_rules))
+                .layer(DefaultBodyLimit::max(rules::IMPORT_BODY_LIMIT)),
+        )
         // Raw input up to 4 MiB arrives base64-encoded beside a draft set,
         // past the default 2 MB body limit.
         .merge(

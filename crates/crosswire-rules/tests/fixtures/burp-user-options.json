@@ -1,0 +1,104 @@
+{
+  "user_options": {
+    "display": { "theme": "dark" },
+    "proxy": {
+      "match_replace_rules": [
+        {
+          "comment": "Swap the user agent",
+          "enabled": true,
+          "is_simple_match": false,
+          "rule_type": "request_header",
+          "string_match": "^User-Agent: .*$",
+          "string_replace": "User-Agent: crosswire-test"
+        },
+        {
+          "comment": "",
+          "enabled": false,
+          "is_simple_match": true,
+          "rule_type": "request_header",
+          "string_match": "",
+          "string_replace": "X-Added: 1"
+        },
+        {
+          "comment": "Price in dollars",
+          "enabled": true,
+          "is_simple_match": true,
+          "rule_type": "response_body",
+          "string_match": "price=",
+          "string_replace": "price=$5"
+        },
+        {
+          "comment": "Keep the version",
+          "enabled": true,
+          "is_simple_match": false,
+          "rule_type": "response_header",
+          "string_match": "^Server: (\\w+)/.*$",
+          "string_replace": "Server: $1 \\$ \\\\x"
+        },
+        {
+          "comment": "Downgrade",
+          "enabled": true,
+          "is_simple_match": false,
+          "rule_type": "request_first_line",
+          "string_match": "HTTP/2",
+          "string_replace": "HTTP/1.1"
+        },
+        {
+          "comment": "Status",
+          "enabled": true,
+          "is_simple_match": true,
+          "rule_type": "response_first_line",
+          "string_match": "403 Forbidden",
+          "string_replace": "200 OK"
+        },
+        {
+          "comment": "Request body token",
+          "enabled": true,
+          "is_simple_match": true,
+          "rule_type": "request_body",
+          "string_match": "token=old",
+          "string_replace": "token=new"
+        },
+        {
+          "comment": "A parameter name",
+          "enabled": true,
+          "is_simple_match": true,
+          "rule_type": "request_param_name",
+          "string_match": "debug",
+          "string_replace": "trace"
+        },
+        {
+          "comment": "A parameter value",
+          "enabled": true,
+          "is_simple_match": true,
+          "rule_type": "request_param_value",
+          "string_match": "false",
+          "string_replace": "true"
+        },
+        {
+          "comment": "Look-behind",
+          "enabled": true,
+          "is_simple_match": false,
+          "rule_type": "response_body",
+          "string_match": "(?<=id=)\\d+",
+          "string_replace": "0"
+        },
+        {
+          "comment": "Named group",
+          "enabled": true,
+          "is_simple_match": false,
+          "rule_type": "response_body",
+          "string_match": "(?<n>a)",
+          "string_replace": "${n}"
+        },
+        {
+          "comment": "No type",
+          "enabled": true,
+          "is_simple_match": true,
+          "string_match": "a",
+          "string_replace": "b"
+        }
+      ]
+    }
+  }
+}

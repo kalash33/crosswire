@@ -812,6 +812,63 @@
         }
       }
     },
+    "/api/v1/rules/export": {
+      "get": {
+        "summary": "Downloads the rule set as a rules document (the file `POST /rules/import`\nreads), as an attachment named `crosswire-rules.json`. The export is the\noperator's own rules, unredacted; it is audited with the rule count.",
+        "operationId": "export_rules",
+        "responses": {
+          "200": {
+            "description": "The rules document, `Content-Disposition: attachment; filename=\"crosswire-rules.json\"`",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "409": {
+            "description": "`rules_load_error`: the stored rules did not load, so there is nothing faithful to export"
+          }
+        }
+      }
+    },
+    "/api/v1/rules/import": {
+      "post": {
+        "summary": "Imports rules into the set, from a rules document or from a Burp Suite\noptions file (its `proxy.match_replace_rules`; entries that cannot be\nmapped are listed in `skipped`). Every imported rule arrives **disabled** and\nthe master switch is left as it is, so nothing an import brings runs\nuntil the operator turns it on. An imported id that the kept rules or an\nearlier imported rule already use is replaced by a fresh ULID. The\nresulting set is validated and compiled before anything changes: a rule\nthat does not validate refuses the whole import (`422 rules_invalid`).",
+        "operationId": "import_rules",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RulesImportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The rules were imported, disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RulesImportResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`bad_mode`: mode is not `append` or `replace`"
+          },
+          "409": {
+            "description": "`rules_load_error`: the stored rules did not load; only `replace` may overwrite them"
+          },
+          "413": {
+            "description": "The body is over 1 MiB"
+          },
+          "422": {
+            "description": "`rules_invalid`: the document is not a rules document, or the resulting set does not validate; `error.errors` lists `{rule_id?, field, code, message}`"
+          }
+        }
+      }
+    },
     "/api/v1/rules/test": {
       "post": {
         "summary": "Runs a rule set (a draft, or the live one) on one message, exactly as\nthe relay would, and returns the result. It sends nothing, records\nnothing and leaves the live counters alone (the set is compiled afresh\nfor the run). The work, including reading a stored body, runs on the\nblocking pool. A read scope suffices (D17).",
@@ -1442,7 +1499,7 @@
             "items": {
               "$ref": "#/components/schemas/ChangeDto"
             },
-            "description": "The changes, in application order, as the history records them."
+            "description": "The changes, in application order: positions of every change (history keeps their bytes up to 1 MiB per message, then a diffs-truncated marker)."
           },
           "changes_truncated": {
             "type": "boolean",
@@ -1595,6 +1652,65 @@
           "skip_out_of_scope": {
             "type": "boolean",
             "description": "Skip out-of-scope requests and their responses."
+          }
+        }
+      },
+      "RulesImportBody": {
+        "type": "object",
+        "description": "The `POST /rules/import` body.",
+        "required": [
+          "document",
+          "mode"
+        ],
+        "properties": {
+          "document": {
+            "type": "object",
+            "description": "A rules document (the `GET /rules/export` file), or a Burp Suite\nuser- or project-options JSON file, whose\n`proxy.match_replace_rules` are mapped onto native rules (detected by\nthat shape)."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`append` (after the current rules) or `replace` (instead of them)."
+          }
+        }
+      },
+      "RulesImportResult": {
+        "type": "object",
+        "description": "What an import did.",
+        "required": [
+          "imported",
+          "skipped"
+        ],
+        "properties": {
+          "imported": {
+            "type": "integer",
+            "description": "Rules added to the set (all disabled).",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RulesImportSkip"
+            },
+            "description": "Entries of the source that were not imported, and why."
+          }
+        }
+      },
+      "RulesImportSkip": {
+        "type": "object",
+        "description": "One source entry an import left out.",
+        "required": [
+          "index",
+          "reason"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "description": "The entry's position in the source's rule list.",
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it was left out."
           }
         }
       },

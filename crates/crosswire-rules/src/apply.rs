@@ -84,11 +84,89 @@ pub struct BodyOut {
     /// The body after every body rule (the input when none changed it).
     pub body: Bytes,
     /// The changes, in application order, with spans into the body (byte 0
-    /// is the first body byte); see [`offset_changes`].
+    /// is the first body byte); see [`offset_changes`]. Past the diff
+    /// budget a [`DIFFS_TRUNCATED`] change appears once and the later
+    /// changes carry no bytes.
     pub changes: Vec<Change>,
     /// One report per rule that applies to this side and scope, in list
     /// order.
     pub per_rule: Vec<RuleReport>,
+}
+
+/// The `custom` reason of the change that marks where a message's recorded
+/// diffs stop (D8). The body stage leaves one where its diff budget runs
+/// out; the recorder cuts the diffs there and keeps one marker last.
+pub const DIFFS_TRUNCATED: &str = "diffs-truncated";
+
+/// Position-only changes the body stage keeps after its diff budget ran
+/// out: one more than the rule test lists (10,000), so it can still say
+/// the list was cut. Later changes are dropped, so the change list stays
+/// bounded however many rules hit.
+pub const MAX_POSITION_ONLY_CHANGES: usize = 10_001;
+
+/// Whether `reason` is the [`DIFFS_TRUNCATED`] marker.
+pub fn is_diffs_truncated(reason: &ChangeReason) -> bool {
+    matches!(reason, ChangeReason::Custom(c) if c == DIFFS_TRUNCATED)
+}
+
+/// The `before` plus `after` bytes the body stage may still copy into its
+/// changes ([`RuleLimits::max_diff_bytes`](crate::RuleLimits::max_diff_bytes)).
+/// Past it, one [`DIFFS_TRUNCATED`] change is left and the later changes keep
+/// their op, span and reason but no bytes (at most
+/// [`MAX_POSITION_ONLY_CHANGES`] of them), so no rule can hold more than the
+/// budget in diff copies for one message, however many rules hit.
+struct DiffBudget {
+    left: usize,
+    spent: bool,
+    positions_left: usize,
+}
+
+impl DiffBudget {
+    fn new(bytes: usize) -> Self {
+        DiffBudget {
+            left: bytes,
+            spent: false,
+            positions_left: MAX_POSITION_ONLY_CHANGES,
+        }
+    }
+
+    /// Copies of `before` and `after` while the budget lasts; empty bytes
+    /// (after pushing the marker once onto `changes`) from the first change
+    /// that would pass it; `None` (drop the change) once
+    /// [`MAX_POSITION_ONLY_CHANGES`] position-only changes were kept.
+    fn copy(
+        &mut self,
+        before: &[u8],
+        after: &[u8],
+        changes: &mut Vec<Change>,
+    ) -> Option<(Bytes, Bytes)> {
+        if !self.spent {
+            let need = before.len().saturating_add(after.len());
+            if need <= self.left {
+                self.left -= need;
+                // Copies, not slices: a slice would keep the whole input
+                // and output buffers alive for as long as the diff lives
+                // (drafts, the recorder queue).
+                return Some((
+                    Bytes::copy_from_slice(before),
+                    Bytes::copy_from_slice(after),
+                ));
+            }
+            self.spent = true;
+            changes.push(Change::new(
+                ChangeOp::Replace,
+                span(0..0),
+                Bytes::new(),
+                Bytes::new(),
+                ChangeReason::Custom(DIFFS_TRUNCATED.into()),
+            ));
+        }
+        if self.positions_left == 0 {
+            return None;
+        }
+        self.positions_left -= 1;
+        Some((Bytes::new(), Bytes::new()))
+    }
 }
 
 /// Why a scan stopped early.
@@ -446,6 +524,12 @@ impl Compiled {
     /// [`RuleLimits::body_growth`](crate::RuleLimits::body_growth); a rule
     /// that would is [`RuleOutcome::Capped`] and leaves its input.
     ///
+    /// The changes' `before` and `after` bytes together stay within
+    /// [`RuleLimits::max_diff_bytes`](crate::RuleLimits::max_diff_bytes):
+    /// from the first change that would pass it, a [`DIFFS_TRUNCATED`]
+    /// change is inserted and the later changes carry no bytes. The output
+    /// body does not depend on the budget.
+    ///
     /// Callers check [`body_rules_apply`](crate::body_rules_apply) on the
     /// head first.
     pub fn apply_body(
@@ -469,11 +553,12 @@ impl Compiled {
             .saturating_add(self.limits().body_growth)
             .min(u32::MAX as usize);
         let target = body_target(side);
+        let mut budget = DiffBudget::new(self.limits().max_diff_bytes);
         for rule in self
             .rules_for(&target)
             .filter(|r| r.applies_to().matches(scope))
         {
-            let outcome = match self.body_rule(rule, &out.body, max_len) {
+            let outcome = match self.body_rule(rule, &out.body, max_len, &mut budget) {
                 Ok(None) => RuleOutcome::NoMatch,
                 Ok(Some((new, changes, hits))) => {
                     out.body = new;
@@ -500,6 +585,7 @@ impl Compiled {
         rule: &CompiledRule,
         body: &Bytes,
         max_len: usize,
+        budget: &mut DiffBudget,
     ) -> Result<Option<(Bytes, Vec<Change>, u32)>, Over> {
         let mut hits = 0u32;
         let mut len = body.len();
@@ -531,27 +617,19 @@ impl Compiled {
         buf.extend_from_slice(&body[at..]);
         let new = buf.freeze();
         let why = reason(rule);
-        let changes = found
-            .iter()
-            .zip(afters)
-            .map(|(h, after)| {
-                let op = match (h.at.is_empty(), after.is_empty()) {
-                    (true, _) => ChangeOp::Insert,
-                    (false, true) => ChangeOp::Delete,
-                    (false, false) => ChangeOp::Replace,
-                };
-                // Copies, not slices: a slice would keep the whole input
-                // and output buffers alive for as long as the diff lives
-                // (drafts, the recorder queue), uncharged to the budget.
-                Change::new(
-                    op,
-                    span(after.clone()),
-                    Bytes::copy_from_slice(&body[h.at.clone()]),
-                    Bytes::copy_from_slice(&new[after]),
-                    why.clone(),
-                )
-            })
-            .collect();
+        let mut changes = Vec::with_capacity(found.len());
+        for (h, after) in found.iter().zip(afters) {
+            let op = match (h.at.is_empty(), after.is_empty()) {
+                (true, _) => ChangeOp::Insert,
+                (false, true) => ChangeOp::Delete,
+                (false, false) => ChangeOp::Replace,
+            };
+            let Some((b, a)) = budget.copy(&body[h.at.clone()], &new[after.clone()], &mut changes)
+            else {
+                continue;
+            };
+            changes.push(Change::new(op, span(after), b, a, why.clone()));
+        }
         Ok(Some((new, changes, hits)))
     }
 
@@ -597,8 +675,12 @@ pub fn offset_changes(changes: Vec<Change>, head_len: usize) -> Vec<Change> {
 /// the `before.len()` bytes (which must equal `before`) become `after`. This
 /// turns the bytes the proxy received into the bytes it sent (format.md,
 /// D1); for a response, the canonical bytes into what the browser received.
-/// `None` when a change does not fit.
+/// `None` when a change does not fit, or when the list holds a
+/// [`DIFFS_TRUNCATED`] marker (the bytes are not all there).
 pub fn replay_forward(input: &[u8], changes: &[Change]) -> Option<Vec<u8>> {
+    if changes.iter().any(|c| is_diffs_truncated(c.reason())) {
+        return None;
+    }
     let mut buf = input.to_vec();
     for c in changes {
         splice(&mut buf, c.span().start() as usize, c.before(), c.after())?;
@@ -609,8 +691,11 @@ pub fn replay_forward(input: &[u8], changes: &[Change]) -> Option<Vec<u8>> {
 /// Undoes `changes` over `output`, in reverse list order: at `span.start`,
 /// `after` becomes `before`. For a request this turns the canonical bytes
 /// (what went upstream) into what the browser sent. `None` when a change
-/// does not fit.
+/// does not fit, or when the list holds a [`DIFFS_TRUNCATED`] marker.
 pub fn undo_reverse(output: &[u8], changes: &[Change]) -> Option<Vec<u8>> {
+    if changes.iter().any(|c| is_diffs_truncated(c.reason())) {
+        return None;
+    }
     let mut buf = output.to_vec();
     for c in changes.iter().rev() {
         splice(&mut buf, c.span().start() as usize, c.after(), c.before())?;

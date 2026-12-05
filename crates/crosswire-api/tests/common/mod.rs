@@ -46,6 +46,9 @@ pub struct Opts {
     /// The stored `match_replace` setting value the rules start from, as
     /// `serve` would read it at open.
     pub match_replace: Option<String>,
+    /// The proxy's limits, as `serve` builds them from its flags (the rule
+    /// test previews under the same hold limit).
+    pub proxy_limits: crosswire_proxy::ProxyLimits,
 }
 
 impl Default for Opts {
@@ -60,6 +63,7 @@ impl Default for Opts {
             proxy_addr: None,
             project: None,
             match_replace: None,
+            proxy_limits: crosswire_proxy::ProxyLimits::default(),
         }
     }
 }
@@ -156,7 +160,10 @@ impl TestApp {
             &config,
         )
         .unwrap()
-        .with_rules(Arc::new(RulesState::load(opts.match_replace.as_deref())));
+        .with_rules(Arc::new(
+            RulesState::load(opts.match_replace.as_deref())
+                .with_proxy_limits(opts.proxy_limits.clone()),
+        ));
 
         let app = router(state.clone());
         tokio::spawn(async move {
