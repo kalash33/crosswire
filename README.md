@@ -156,7 +156,7 @@ stream, is [docs/api.md](docs/api.md); the credential design is
 | Browser launcher | `crosswire browser` and `crosswire app`: Chrome, Chromium, Edge or Brave with a dedicated profile | Shipped |
 | Web UI | Embedded in the binary; dark and light themes, remappable shortcuts, installable as its own window | Shipped |
 | REST and WebSocket API | Own loopback socket, bootstrap session and scoped tokens, OpenAPI document | Shipped |
-| Intruder | Positions, payloads, attacks | Not yet (0.2) |
+| Intruder | Positions, payloads, attacks | Not yet (0.3) |
 | HTTP/2 and WebSocket editing | Proxying and editing | Not yet (spec section 14) |
 | Extensions and plugins | | Not yet |
 | Team mode | Free self-hosted team mode | Not yet (spec section 14) |
@@ -208,7 +208,8 @@ the main 0.1.x work. See [CHANGELOG.md](CHANGELOG.md).
 |---|---|
 | **0.1.0** | HTTP/1.1 proxy, byte-exact history, repeater, intercept, scope, decoder, embedded web UI, attested releases |
 | **0.1.x** | Virtualised History table, faster ingest, release hardening |
-| **0.2** | Response intercept, match-and-replace, Intruder, crates.io publishing |
+| **0.2** | Response intercept, match-and-replace |
+| **0.3** | Intruder-style fuzzing, crates.io publishing |
 | Later | HTTP/2, WebSocket editing, plugins, free self-hosted team mode, HTTP/3 |
 
 The full design, including the honest competitive picture and dated estimates,

@@ -16,7 +16,7 @@ run, see the [README](../README.md).
 | Comparer | **Repeater: Compare with previous** | Line diff of two responses from the same tab (capped at 2 MiB a side). There is no free-form two-item comparer. |
 | Target > Scope | **Scope** | Include and exclude rules; every exchange records its verdict. |
 | Decoder | **Decoder** | A route of its own, and a pane for the selected message. |
-| Intruder | Not yet | Planned for 0.2. |
+| Intruder | Not yet | Planned for 0.3. |
 | Extensions, BApp Store | Not yet | There is no extension API in 0.x. |
 | Collaborator | Not planned for 0.x | |
 
