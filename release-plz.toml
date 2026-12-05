@@ -38,4 +38,4 @@ git_tag_enable = true
 git_tag_name = "v{{ version }}"
 changelog_update = true
 changelog_path = "CHANGELOG.md"
-changelog_include = ["crosswire-api", "crosswire-ca", "crosswire-client", "crosswire-core", "crosswire-h1", "crosswire-model", "crosswire-proxy", "crosswire-recorder-tests", "crosswire-scope", "crosswire-store", "crosswire-tools"]
+changelog_include = ["crosswire-api", "crosswire-ca", "crosswire-client", "crosswire-core", "crosswire-h1", "crosswire-model", "crosswire-proxy", "crosswire-recorder-tests", "crosswire-rules", "crosswire-scope", "crosswire-store", "crosswire-tools"]
