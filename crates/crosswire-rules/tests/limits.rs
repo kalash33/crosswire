@@ -254,8 +254,11 @@ fn pathological_patterns_are_linear() {
         // exponential here).
         assert!(t4 < Duration::from_secs(20), "{pattern}: {t4:?} on 4 MiB");
         let ratio = t4.as_secs_f64() / t1.as_secs_f64().max(1e-6);
+        // Linear is 4.0. macOS CI measured 5.2 and 5.9 because a 4 MiB body
+        // falls out of the CPU cache; quadratic would be about 16, so 8.0
+        // still catches any super-linear pass.
         assert!(
-            ratio <= 5.0 || t4 < Duration::from_millis(5),
+            ratio <= 8.0 || t4 < Duration::from_millis(5),
             "{pattern}: 4 MiB {t4:?} vs 1 MiB {t1:?} (ratio {ratio:.2})"
         );
     }
