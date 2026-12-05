@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/kalash33/crosswire/compare/v0.1.2...v0.2.0) - 2026-12-05
+
 ### Added
 
 - Response intercept. Intercept can now hold a response before it reaches the
