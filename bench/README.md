@@ -147,6 +147,7 @@ is built first so no run follows a cold release build.
 | **after M-a** (`cffa629`: T1–T5, response intercept), 2026-12-01 | 1463 / 1026 / 1029 | **1029** (−41) | 23,506 / 30,621 req/s | within ±0.05 ms; every run < 2 ms. The first latency run (straight after Spotlight indexing settled) is the high one, as in the baseline row; two throughput runs back to back, both well over 5,000 |
 | **after M-b**, rules master on with an empty set (`CROSSWIRE_PERF_RULES=empty`; `4ae2560`: T6–T10 plus review fixes), 2026-12-02 | 1101 / 1167 / 1103 | **1103** (+33) | 34,980 req/s | within ±0.05 ms; every run < 2 ms. Runs started at 1-min load < 4, AC, Low Power Mode 0 (the 5- and 15-min loads were still settling from earlier builds) |
 | after M-b, rules loaded with the master switch off (`CROSSWIRE_PERF_RULES=off`: the head20 and body5 rules, switch off) | 1155 / 1081 / 1091 | **1091** (+21) | — | within ±0.05 ms; every run < 2 ms |
+| **final 0.2 gate**, rules master on with an empty set (`CROSSWIRE_PERF_RULES=empty`; main at `2a37e49`, all of 0.2), 2026-12-07 | 1070 / 1046 / 1090 | **1070** (+0) | 34,799 req/s | within ±0.05 ms; every run < 2 ms. AC, Low Power Mode 0, 1-min load < 3.4 at each run (direct p50 632-659 µs, steady). An earlier attempt under heavy Spotlight load was discarded as invalid |
 
 #### M-b rule loads (not the no-rules budget)
 
