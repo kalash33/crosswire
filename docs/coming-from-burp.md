@@ -63,8 +63,9 @@ literal or a regex, a replacement and its own on/off switch, and the rules
 run in list order. A few things differ:
 
 - **Scope.** A rule applies to in-scope traffic by default (and to
-  everything while no scope is set); set **Applies to** to `all` to match
-  Burp, where rules ignore scope.
+  everything while no scope is set); set **Applies to** to `all` to apply a
+  rule to every message. Burp's rules apply to all proxied traffic unless you
+  tick its own "only apply to in-scope items" option for the whole table.
 - **Regex dialect.** Patterns are Rust `regex` syntax, which runs in linear
   time: no look-around and no back-references. A replacement uses `$1` or
   `${1}` for a group and `$$` for a literal `$`.
@@ -123,8 +124,10 @@ together with the body rules that need it.
 
 ## Keyboard shortcuts
 
-Defaults follow Burp's where the browser allows it. Ctrl is the modifier on every
-platform (not Cmd). Press `?` for the in-app sheet. Every one of these can be
+Defaults follow Burp's where the browser allows it. The Burp column is from
+Burp's default hotkeys as we know them; check **Settings > Suite > Hotkeys** in
+your copy, and a dash means we have not confirmed a Burp default. Ctrl is the
+modifier on every platform (not Cmd). Press `?` for the in-app sheet. Every one of these can be
 remapped in **Settings**, which refuses browser-reserved chords, bare keys and
 conflicts.
 
@@ -136,9 +139,9 @@ conflicts.
 | Drop (Intercept) | Ctrl+D | Ctrl+D |
 | Intercept response (on a held request) | Alt+R | |
 | Toggle intercept | Ctrl+I | Ctrl+T, which browsers reserve for a new tab |
-| Decode selection | Ctrl+Shift+D | no default |
-| Next / previous tab | Ctrl+Shift+] / Ctrl+Shift+[ | same |
-| Copy as curl | Ctrl+Shift+C | Ctrl+Shift+C |
+| Decode selection | Ctrl+Shift+D | — |
+| Next / previous tab | Ctrl+Shift+] / Ctrl+Shift+[ | — |
+| Copy as curl | Ctrl+Shift+C | — |
 | Copy raw | Ctrl+Shift+S | |
 | Shortcut sheet | ? | |
 
