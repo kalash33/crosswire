@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Repeater no longer shows an empty response (0 B, no status) for a send to a
+  fast target. The send returned as soon as the store accepted the exchange,
+  before it was committed, so the response pane read it back too early and
+  got nothing. `POST /api/v1/repeater/send` now answers once the exchange
+  (and any redirect hops) is committed and readable, waiting at most 5
+  seconds.
+
 ## [0.2.0](https://github.com/kalash33/crosswire/compare/v0.1.2...v0.2.0) - 2026-12-05
 
 ### Added
