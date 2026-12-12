@@ -49,6 +49,9 @@ pub struct Opts {
     /// The proxy's limits, as `serve` builds them from its flags (the rule
     /// test previews under the same hold limit).
     pub proxy_limits: crosswire_proxy::ProxyLimits,
+    /// The store's batch interval: how long the writer may hold an accepted
+    /// exchange before committing it (a long one widens commit races).
+    pub batch_interval: Duration,
 }
 
 impl Default for Opts {
@@ -64,6 +67,7 @@ impl Default for Opts {
             project: None,
             match_replace: None,
             proxy_limits: crosswire_proxy::ProxyLimits::default(),
+            batch_interval: Duration::from_millis(20),
         }
     }
 }
@@ -95,7 +99,7 @@ impl TestApp {
         let tmp = TempDir::new().unwrap();
         let project = Project::create(&tmp.path().join("p")).unwrap();
         let cfg = StoreConfig {
-            batch_interval: Duration::from_millis(20),
+            batch_interval: opts.batch_interval,
             event_capacity: opts.event_capacity,
             ..StoreConfig::default()
         };

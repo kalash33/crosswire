@@ -10,6 +10,11 @@
 //
 // A ROW is an ExchangeRowDto plus a local `uncommitted` flag the live stream
 // toggles (a `received` event marks it, a `committed` event clears it).
+//
+// Event frames carry only ids, so a row that arrives live starts as a
+// placeholder (no method, host, path or status). Once its `committed` event
+// arrives the row is readable, and the store reads its summary back from
+// `GET /exchanges` (the same filter, from the first page) to fill it in.
 
 import { apiGet, type QueryParams } from '../api/client';
 import { patchExchange, type DiffDto } from '../api/exchanges';
@@ -17,6 +22,7 @@ import type { PatchBody } from '../api/types';
 import { addTag } from '../tags';
 import { tagSavePending, tagSavesSettled } from './tag-saves';
 import { buildIndex, newIndex } from './row-index';
+import { FillScan, idSet } from './live-fill';
 import { events, type Event } from './events.svelte';
 
 /** One history row, exactly the fields alpha.2 provides (no mime/tls/ms). */
@@ -173,6 +179,11 @@ export function createHistory(opts: HistoryOptions = {}) {
   // tracked nothing, and left the button disabled for good.
   let nextCursor = $state<string | null>(null);
   let loaded = false;
+  // Ids of live placeholder rows not filled in yet, and the committed subset
+  // waiting for a read-back (see fill()).
+  const placeholders = idSet();
+  const wanted = idSet();
+  let filling = false;
 
   function params(after: string | undefined): QueryParams {
     const f = activeFilter;
@@ -219,6 +230,10 @@ export function createHistory(opts: HistoryOptions = {}) {
       } else {
         rows = page.items.map(toRow);
         generation++;
+        // The page is the server's view: whatever placeholders were shown
+        // are either in it, complete, or excluded by the filter.
+        placeholders.clear();
+        wanted.clear();
       }
       nextCursor = page.next_cursor;
       loaded = true;
@@ -279,10 +294,12 @@ export function createHistory(opts: HistoryOptions = {}) {
         } else {
           freshAt.set(ev.id, fresh.length);
           fresh.push(placeholderRow(ev.id));
+          placeholders.add(ev.id);
           changed = true;
         }
       } else if (ev.type === 'committed') {
         for (const id of ev.ids) {
+          if (placeholders.has(id)) wanted.add(id);
           const f = freshAt.get(id);
           if (f !== undefined) {
             fresh[f] = { ...fresh[f], uncommitted: false, state: 'committed' };
@@ -296,15 +313,76 @@ export function createHistory(opts: HistoryOptions = {}) {
         }
       }
     }
-    if (!changed) return;
-    fresh.reverse();
-    if (fresh.length === 0) {
-      rows = base;
-      return;
+    if (changed) {
+      fresh.reverse();
+      if (fresh.length === 0) {
+        rows = base;
+      } else {
+        const merged = [...fresh, ...base];
+        if (merged.length > maxRows) trimmed++;
+        rows = merged.slice(0, maxRows);
+      }
     }
-    const merged = [...fresh, ...base];
-    if (merged.length > maxRows) trimmed++;
-    rows = merged.slice(0, maxRows);
+    if (wanted.size > 0) void fill();
+  }
+
+  /**
+   * Read the summaries of committed placeholder rows back from the server and
+   * put them in place. The list is newest first by id (a ULID), so this pages
+   * from the first page under the active filter until every wanted id is seen
+   * or a page goes past the oldest of them; a wanted id not seen by then is
+   * excluded by the filter and its placeholder is dropped. One read runs at a
+   * time and takes every id that committed meanwhile. A failed read leaves the
+   * placeholders for the next live event (or a reload) to retry; a replace
+   * while the read is in flight wins.
+   */
+  async function fill(): Promise<void> {
+    if (filling) return;
+    filling = true;
+    try {
+      while (wanted.size > 0 && !disposed) {
+        const want = idSet(wanted);
+        wanted.clear();
+        const gen = generation;
+        const scan = new FillScan<ExchangeRowDto>(want);
+        let after: string | undefined;
+        try {
+          for (;;) {
+            const page = await get<PageDto<ExchangeRowDto>>(EXCHANGES, params(after));
+            if (gen !== generation || disposed) break;
+            // Bounded: a pathological backlog is left to a reload.
+            const done = scan.take(page.items, page.next_cursor);
+            if (done || page.items.length === 0 || scan.scanned >= maxRows) break;
+            after = page.next_cursor ?? undefined;
+          }
+        } catch {
+          // Keep the placeholders; the next live event or a reload retries.
+          for (const id of want) if (placeholders.has(id)) wanted.add(id);
+          break;
+        }
+        if (gen !== generation || disposed) continue;
+        // Fill in what was found; drop what the filter excludes.
+        const next: Row[] = [];
+        let edited = false;
+        for (const r of rows) {
+          const mine = want.has(r.id) && placeholders.has(r.id);
+          const dto = mine ? scan.found.get(r.id) : undefined;
+          if (dto) {
+            next.push(toRow(dto));
+            edited = true;
+          } else if (mine && scan.settled) {
+            // Excluded by the active filter: dropped.
+            edited = true;
+          } else {
+            next.push(r);
+          }
+        }
+        for (const id of want) if (scan.settled || scan.found.has(id)) placeholders.delete(id);
+        if (edited) rows = next;
+      }
+    } finally {
+      filling = false;
+    }
   }
 
   function onEvent(ev: Event): void {

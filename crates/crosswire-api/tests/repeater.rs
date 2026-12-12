@@ -102,6 +102,60 @@ async fn assisted_send_fixes_framing() {
     );
 }
 
+/// A send answers only once its exchange is readable. Against a fast
+/// upstream the response arrives long before the store's writer commits its
+/// batch; a client that reads the exchange right after the send (the
+/// Repeater response pane does) used to get a 404 and showed an empty
+/// response. A one-second batch interval makes that window certain.
+#[tokio::test]
+async fn send_returns_once_the_exchange_is_readable() {
+    let upstream = spawn_upstream(OK_CLOSE.to_vec()).await;
+    let app = TestApp::with(Opts {
+        allow: vec![("127.0.0.1".to_string(), upstream.port)],
+        batch_interval: std::time::Duration::from_secs(1),
+        ..Opts::default()
+    })
+    .await;
+    let cookie = app.session_cookie().await;
+    let raw = STANDARD.encode(b"GET /fast HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    let body = format!(
+        "{{\"host\":\"127.0.0.1\",\"port\":{},\"raw\":\"{raw}\",\"mode\":\"raw\"}}",
+        upstream.port
+    );
+    let resp = app
+        .send(
+            "POST",
+            "/api/v1/repeater/send",
+            &send_headers(&cookie),
+            Some(body.as_bytes()),
+        )
+        .await;
+    assert_eq!(resp.status, 200, "{}", resp.body_string());
+    let id = resp.json()["exchange_id"].as_str().unwrap().to_string();
+
+    // No wait: read it back at once, as the UI does.
+    let read = [
+        ("Cookie", cookie.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let ex = app.get(&format!("/api/v1/exchanges/{id}"), &read).await;
+    assert_eq!(
+        ex.status,
+        200,
+        "the exchange is readable: {}",
+        ex.body_string()
+    );
+    assert!(
+        ex.json()["response"]["head"].is_object(),
+        "the response head is stored"
+    );
+    let resp_body = app
+        .get(&format!("/api/v1/exchanges/{id}/body/resp"), &read)
+        .await;
+    assert_eq!(resp_body.status, 200, "the response body is readable");
+    assert_eq!(resp_body.body_string(), "ok");
+}
+
 #[tokio::test]
 async fn draft_round_trip() {
     let app = TestApp::new().await;

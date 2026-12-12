@@ -1,6 +1,8 @@
 //! Repeater routes: send a request and manage per-tab drafts.
 
+use std::collections::HashSet;
 use std::sync::PoisonError;
+use std::time::Duration;
 
 use crate::extract::{Json, Path};
 use axum::extract::State;
@@ -9,6 +11,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use bytes::Bytes;
 use crosswire_client::VerifyMode;
+use crosswire_model::Event;
+use crosswire_store::{EventStream, Store};
 use crosswire_tools::{FollowRedirects, Mode, SendError, SendOutcome, SendRequest};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -22,6 +26,12 @@ use crate::routes::parse_ulid;
 
 /// The largest draft payload accepted.
 const MAX_DRAFT_BYTES: usize = 1024 * 1024;
+
+/// How long a send waits for its exchanges to be committed before it answers
+/// anyway. The writer commits a batch every 250 ms by default; this covers a
+/// few of its retries after a database failure, and bounds the request when
+/// an exchange is never committed (set aside as bad, or the store stopping).
+const COMMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// The `POST /repeater/send` body (the `SendRequest` fields except `tab`).
 #[derive(Deserialize, ToSchema)]
@@ -208,8 +218,50 @@ pub async fn send_request(
         reuse: body.reuse,
         allow_out_of_scope: body.allow_out_of_scope,
     };
+    // Subscribe before sending, so the commit cannot be announced unseen.
+    let events = state.store.subscribe();
     let outcome = state.repeater.send(req).await.map_err(map_send_err)?;
+    // The repeater returns once the store has accepted the exchange, which is
+    // before its batch is committed and readable. Answer once it is, so a
+    // client that reads the exchange back at once (the UI's response pane
+    // does) finds it instead of a 404.
+    let ids = std::iter::once(outcome.exchange_id).chain(outcome.redirects.iter().copied());
+    if !wait_committed(&state.store, events, ids, COMMIT_WAIT).await {
+        tracing::warn!(
+            id = %outcome.exchange_id,
+            "repeater send answered before its exchange was committed"
+        );
+    }
     Ok(Json(SendOutcomeDto::from(outcome)))
+}
+
+/// Waits until every id in `ids` is committed, reading `events` (subscribed
+/// before the exchanges were submitted). After a lag the missed `Committed`
+/// events are unknown, so the store is asked directly. Returns `false` when
+/// `limit` passes or the store goes away first.
+async fn wait_committed(
+    store: &Store,
+    mut events: EventStream,
+    ids: impl IntoIterator<Item = Ulid>,
+    limit: Duration,
+) -> bool {
+    let mut pending: HashSet<Ulid> = ids.into_iter().collect();
+    let deadline = tokio::time::Instant::now() + limit;
+    while !pending.is_empty() {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(Event::Committed { ids, .. })) => {
+                for id in &ids {
+                    pending.remove(id);
+                }
+            }
+            Ok(Some(Event::Lagged { .. })) => {
+                pending.retain(|id| !matches!(store.get(*id), Ok(Some(_))));
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Maps a send error to an API error.

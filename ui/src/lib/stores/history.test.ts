@@ -501,6 +501,126 @@ describe('history store: races and teardown', () => {
   });
 });
 
+describe('history store: live rows are filled in', () => {
+  function sub() {
+    let emit: (e: Event) => void = () => {};
+    return { subscribe: (oe: (e: Event) => void) => ((emit = oe), () => {}), emit: (e: Event) => emit(e) };
+  }
+  // Real ULIDs: the list is newest first by id, and the fill relies on it.
+  const OLD = '01JZ0000000000000000000000';
+  const N1 = '01JZ0000000000000000000001';
+  const N2 = '01JZ0000000000000000000002';
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+
+  it('a row that arrives live gets its method, host, path and status once committed', async () => {
+    const s = sub();
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(page([row(OLD)]))
+      .mockResolvedValueOnce(
+        page([row(N1, { method: 'POST', host: 'live.test', path: '/new', status: 201, resp_len: 7 }), row(OLD)]),
+      );
+    const h = createHistory({ get, subscribe: s.subscribe, schedule: sync });
+    await h.applyFilter({ host_contains: 'test' });
+
+    s.emit({ type: 'received', id: N1, seq: 1 } as Event);
+    expect(h.rows[0]).toMatchObject({ id: N1, method: null, uncommitted: true });
+    s.emit({ type: 'committed', ids: [N1], seq: 2 } as Event);
+    await settle();
+
+    expect(get).toHaveBeenCalledTimes(2);
+    // The read-back uses the view's filter, from the first page.
+    const params = get.mock.calls[1][1] as Record<string, unknown>;
+    expect(params).toMatchObject({ host_contains: 'test' });
+    expect(params.after).toBeUndefined();
+    expect(h.rows.map((r) => r.id)).toEqual([N1, OLD]);
+    expect(h.rows[0]).toMatchObject({
+      method: 'POST',
+      host: 'live.test',
+      path: '/new',
+      status: 201,
+      resp_len: 7,
+      state: 'committed',
+      uncommitted: false,
+    });
+    // The replace counter is untouched: the view keeps its scroll position.
+    expect(h.indexOf(N1)).toBe(0);
+  });
+
+  it('drops a live row the active filter excludes', async () => {
+    const s = sub();
+    const get = vi.fn().mockResolvedValueOnce(page([row(OLD)])).mockResolvedValueOnce(page([row(OLD)], null));
+    const h = createHistory({ get, subscribe: s.subscribe, schedule: sync });
+    await h.applyFilter({ method: 'GET' });
+    s.emit({ type: 'received', id: N1, seq: 1 } as Event);
+    s.emit({ type: 'committed', ids: [N1], seq: 2 } as Event);
+    await settle();
+    expect(h.rows.map((r) => r.id)).toEqual([OLD]);
+  });
+
+  it('pages until it passes the oldest wanted id, and reads a burst once', async () => {
+    const s = sub();
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(page([row(OLD)]))
+      .mockResolvedValueOnce(page([row(N2, { path: '/two' })], 'c1'))
+      .mockResolvedValueOnce(page([row(N1, { path: '/one' }), row(OLD)], null));
+    const h = createHistory({ get, subscribe: s.subscribe, schedule: sync });
+    await h.applyFilter({});
+    s.emit({ type: 'received', id: N1, seq: 1 } as Event);
+    s.emit({ type: 'received', id: N2, seq: 2 } as Event);
+    s.emit({ type: 'committed', ids: [N1, N2], seq: 3 } as Event);
+    await settle();
+    expect(get).toHaveBeenCalledTimes(3);
+    expect((get.mock.calls[2][1] as Record<string, unknown>).after).toBe('c1');
+    expect(h.rows.map((r) => [r.id, r.path])).toEqual([
+      [N2, '/two'],
+      [N1, '/one'],
+      [OLD, '/'],
+    ]);
+  });
+
+  it('a committed event for a row that is already complete reads nothing', async () => {
+    const s = sub();
+    const get = vi.fn().mockResolvedValue(page([row(OLD)]));
+    const h = createHistory({ get, subscribe: s.subscribe, schedule: sync });
+    await h.applyFilter({});
+    s.emit({ type: 'received', id: OLD, seq: 1 } as Event);
+    s.emit({ type: 'committed', ids: [OLD], seq: 2 } as Event);
+    await settle();
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it('a read that fails leaves the placeholder, and a replace in flight wins', async () => {
+    const s = sub();
+    let resolve: (p: PageDto<ExchangeRowDto>) => void = () => {};
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(page([row(OLD)]))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce(() => new Promise((r) => (resolve = r)))
+      .mockResolvedValueOnce(page([row(OLD, { path: '/reloaded' })]));
+    const h = createHistory({ get, subscribe: s.subscribe, schedule: sync });
+    await h.applyFilter({});
+    s.emit({ type: 'received', id: N1, seq: 1 } as Event);
+    s.emit({ type: 'committed', ids: [N1], seq: 2 } as Event);
+    await settle();
+    expect(h.rows[0]).toMatchObject({ id: N1, method: null });
+    expect(h.error).toBeNull();
+
+    // Another commit retries; a reload lands before the read-back resolves.
+    s.emit({ type: 'received', id: N2, seq: 3 } as Event);
+    s.emit({ type: 'committed', ids: [N2], seq: 4 } as Event);
+    await settle();
+    await h.reload();
+    resolve(page([row(N2, { path: '/stale' }), row(N1), row(OLD)]));
+    await settle();
+    expect(h.rows.map((r) => [r.id, r.path])).toEqual([[OLD, '/reloaded']]);
+  });
+});
+
 describe('clientFilter', () => {
   const rows = [
     { host: 'Api.Example.test', path: '/Login', tags: ['auth'] },

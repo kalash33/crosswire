@@ -351,7 +351,10 @@ The response (`SendOutcomeDto`) has the new `exchange_id`, the `scope_state`
 (wire name), the `changes` made in assisted mode, `skipped` notes (edits
 deliberately not made), `cert_override` (whether an invalid chain was
 accepted), `ttfb_ms`, `total_ms` and `redirects`, the exchange ids of the hops
-followed. Each entry of `changes` (`ChangeDto`) is
+followed. The call answers once those exchanges are committed, so
+`GET /api/v1/exchanges/{id}` finds them straight away (if the store has not
+committed them within 5 seconds, it answers anyway and they appear once
+committed). Each entry of `changes` (`ChangeDto`) is
 `{"op":...,"reason":...,"start":N,"end":N}` with the frozen wire codes (the same
 codes the project file uses):
 
