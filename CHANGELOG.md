@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/kalash33/crosswire/compare/v0.2.0...v0.2.1) - 2026-12-12
+
 ### Fixed
 
 - Repeater no longer shows an empty response (0 B, no status) for a send to a
@@ -20,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   id, so these rows stayed blank until the list was reloaded. Once a row is
   committed, History now reads its summary back under the current filter,
   and drops it if the filter excludes it.
+- Updated `serde_json` to 1.0.157 for RUSTSEC-2026-0649. Crosswire does not
+  use `RawValue`, so it was not affected; the update keeps `cargo deny` clean.
 
 ## [0.2.0](https://github.com/kalash33/crosswire/compare/v0.1.2...v0.2.0) - 2026-12-05
 
