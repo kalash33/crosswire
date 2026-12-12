@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   got nothing. `POST /api/v1/repeater/send` now answers once the exchange
   (and any redirect hops) is committed and readable, waiting at most 5
   seconds.
+- History rows for traffic that arrives while the view is open now show
+  their method, host, path and status. Live events carry only the exchange
+  id, so these rows stayed blank until the list was reloaded. Once a row is
+  committed, History now reads its summary back under the current filter,
+  and drops it if the filter excludes it.
 
 ## [0.2.0](https://github.com/kalash33/crosswire/compare/v0.1.2...v0.2.0) - 2026-12-05
 
