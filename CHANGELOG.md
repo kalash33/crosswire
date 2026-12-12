@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/kalash33/crosswire/compare/v0.2.0...v0.2.1) - 2026-12-12
+
+### Internal
+
+- *(ui)* rebuild the bundle for 0.2.1
+
 ### Fixed
 
 - Repeater no longer shows an empty response (0 B, no status) for a send to a
